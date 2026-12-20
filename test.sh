@@ -100,7 +100,12 @@ for p in 46391 46392 46393; do
   done
 done
 
-binx test --coverage --min 100 "$@"
+# Every line must run, except on Redis 6, which lacks what some lines are
+# for (sharded channels, functions): there every test must still pass.
+case "$image" in
+  redis:6*) binx test --coverage "$@" ;;
+  *) binx test --coverage --min 100 "$@" ;;
+esac
 
 # The example program runs too, against the same server.
 if [ "$#" -eq 0 ]; then

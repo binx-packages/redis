@@ -358,6 +358,12 @@ fn heard(r: redis.Conn, sub: redis.Subscriber, channel: String, payload: String)
 
 fn test_sharded_channels_on_every_node() -> ! {
   let r = cluster()
+
+  // Sharded channels came in Redis 7.
+  if r.server_version().starts_with("6.") {
+    r.close()
+    return
+  }
   let names = ["city:\{mtl\}", "city:\{qc\}", "city:\{laval\}", "city:\{gatineau\}", "city:\{sherbrooke\}"]
   let sub = r.subscribe_sharded(names)?
 

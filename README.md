@@ -46,6 +46,8 @@ An example that uses most of it: [examples/visits.bx](examples/visits.bx).
 - [The pool](#the-pool)
 - [Sentinel](#sentinel)
 - [Cluster](#cluster)
+- [Ring](#ring)
+- [Client-side caching](#client-side-caching)
 - [Time limits](#time-limits)
 - [Failures](#failures)
 - [Tracing](#tracing)
@@ -77,6 +79,7 @@ Settings go after `?`, joined by `&`:
 | `ca_file` | The certificate authorities to trust (PEM), for TLS. | the system's |
 | `cert`, `key` | A client certificate and its key (PEM), for servers that ask for one. | none |
 | `sentinel_user`, `sentinel_password` | The login for the sentinels (see [Sentinel](#sentinel)). | none |
+| `read_from_replicas` | `yes`: in a cluster, reads go to replicas (see [Cluster](#cluster)). | `no` |
 
 `r.close()` closes the connection. Closing twice does nothing.
 
@@ -100,9 +103,12 @@ Typed helpers, for the commands used most:
 | Hashes | `hset`, `hget`, `hgetall`, `hdel`, `hincr`, `hexists`, `hlen`, `hscan` |
 | Lists | `lpush`, `rpush`, `lpop`, `rpop`, `lrange`, `llen`, `ltrim`, `lrem`, `blpop`, `brpop`, `lmove`, `blmove` |
 | Sets | `sadd`, `srem`, `smembers`, `sismember`, `scard`, `sinter`, `sunion` |
+| Geo | `geoadd`, `geopos`, `geodist`, `geosearch` (around a place), `geosearch_from` (around a member) |
+| HyperLogLog | `pfadd`, `pfcount`, `pfmerge` |
+| Bits | `setbit`, `getbit`, `bitcount`, `bitpos`, `bitop` |
 | Sorted sets | `zadd`, `zscore`, `zincr`, `zrange`, `zrevrange`, `zrange_by_score`, `zrank`, `zrem`, `zcard`, `zcount`, `zpopmin`, `zpopmax`, `bzpopmin` |
 | Streams | see [Streams](#streams) |
-| The server | `ping`, `publish`, `dbsize`, `flushdb`, `info` |
+| The server | `ping`, `publish`, `spublish`, `dbsize`, `flushdb`, `info` |
 
 A value that may not be there is an optional: `r.get("city")?` is a `String?`, `none` when the key doesn't exist. Times are in milliseconds everywhere (`set_for`, `expire`, `ttl`, `blpop`...), as in the rest of BinX.
 
@@ -192,7 +198,7 @@ while true {
 }
 ```
 
-A name with `*`, `?` or `[` is a pattern (PSUBSCRIBE); `m.pattern` says which one matched. `receive_within(ms)` waits at most that long. `listen` and `stop_listening` change the channels; `close` ends it. When the connection drops, the subscriber connects again by itself (waiting longer between tries, up to 2 s) and listens to the same channels; messages published meanwhile are lost, as with any Redis subscriber.
+A name with `*`, `?` or `[` is a pattern (PSUBSCRIBE); `m.pattern` says which one matched. `r.subscribe(channels)` does the same with a connection's address, so a pool, a cluster or a ring can be asked too. `receive_within(ms)` waits at most that long. `listen` and `stop_listening` change the channels; `close` ends it. When the connection drops, the subscriber connects again by itself (waiting longer between tries, up to 2 s) and listens to the same channels; messages published meanwhile are lost, as with any Redis subscriber.
 
 ## The pool
 
@@ -226,7 +232,36 @@ One or a few nodes are enough to start; the cluster says where the rest are. Eac
 - A **pipeline** is split between the nodes, and its replies come back in the order of its commands.
 - A **transaction**, `watch` and a **script** run on one node, so their keys must share a hash slot. A tag in braces makes keys share one: `cart:{42}:items` and `cart:{42}:total` both hash `42`. Keys in different slots get the server's `CROSSSLOT` error.
 - `scan`, `dbsize`, `flushdb` and `load` cover every master; `r.masters()` gives a connection to each, for anything else.
-- Commands without a key (`PING`, `INFO`, `PUBLISH`) go to one master. For pub/sub, `redis.subscribe` to any node: the cluster passes messages on.
+- Commands without a key (`PING`, `INFO`, `PUBLISH`) go to one master. `r.subscribe(channels)` listens through one node: the cluster passes every message on.
+- **Sharded channels** (Redis 7): `r.spublish(channel, message)` and `r.subscribe_sharded(channels)`. Each channel lives on the node holding its slot, so messages don't cross the whole cluster. The subscriber listens on each node needed, and follows a channel when its slot moves or its node goes away.
+- **Reads from replicas**: with `?read_from_replicas=yes`, commands that only read go to the replicas of the key's master, taking turns, and to the master when it has none (or one refuses). A replica may be a moment behind its master: use it for reads that can be.
+
+## Ring
+
+Keys spread over Redis servers that know nothing of each other, for caches (go-redis's Ring):
+
+```
+let r = redis.ring(["redis://:secret@cache-1:6379", "redis://:secret@cache-2:6379"], 10)?
+```
+
+Each key goes to a server chosen from its hash slot and the servers' names (`host:port/db`), so every client of the same servers puts it on the same one. A heartbeat pings each server twice a second: after three missed answers its keys go to the others, until it answers again. What it held is out of reach meanwhile: a ring is for data that can be lost, like a cache.
+
+As in a cluster, keys of one command, transaction, `watch` or script must share a slot (`{tag}`), or the call fails with `Invalid` and the code `CROSSSLOT` before anything is sent. `PUBLISH` goes to the server of its channel, and `r.subscribe` follows each channel there; a pattern can't be followed across servers.
+
+## Client-side caching
+
+Reads answered from the program's memory, kept right by Redis (6 and up):
+
+```
+let r = redis.cached("redis://:secret@localhost:6379", 10, 10_000)?   // a pool of 10, up to 10,000 answers
+r.get("city:42")?     // asks Redis
+r.get("city:42")?     // from memory, until city:42 changes
+let st = r.cache_stats()   // hits, misses and answers held (none without a cache)
+```
+
+Redis tells the cache which keys changed (`CLIENT TRACKING`), on a connection of its own, and their answers are dropped before anyone reads them again. An answer read while one of its keys changed is never kept. Past `max_keys` answers, the oldest go. If the connection hearing changes drops, every answer is dropped and the cache starts again with new connections, trying at most once a second.
+
+Only single commands that read keys are kept (`GET`, `HGETALL`, `LRANGE`, `ZRANGE`...). Writes, pipelines, transactions, server errors and reads whose answer changes by itself (`TTL`, `SRANDMEMBER`) always go to Redis.
 
 ## Time limits
 
@@ -282,13 +317,12 @@ Each command (a pipeline or a transaction counts as one) is reported with OpenTe
 | OpenTelemetry tracing | ✅ | ✅ (a separate module) | ❌ |
 | Failures with a kind | ✅ | ❌ (one error type) | ✅ (ErrorKind) |
 | A late answer can never reach the next command | ✅ (the connection is closed) | ✅ | ✅ |
-| Sharded pub/sub (SSUBSCRIBE) | ❌ | ✅ | ✅ |
-| Client-side caching (CLIENT TRACKING) | ❌ | ✅ | ✅ |
-| Typed helpers for geo, HyperLogLog, bitmaps | ❌ (`do` runs them) | ✅ | ✅ |
-| Reading from replicas in a cluster | ❌ | ✅ | ✅ |
-| Ring (sharding without a cluster) | ❌ | ✅ | ❌ |
-
-The ❌ rows are on [BinX's roadmap](https://github.com/binx-lang/compiler/blob/main/docs/roadmap.md).
+| Sharded pub/sub (SSUBSCRIBE), following slots that move | ✅ | ✅ | ✅ |
+| Client-side caching (CLIENT TRACKING) | ✅ | ✅ | ✅ |
+| Typed helpers for geo, HyperLogLog, bitmaps | ✅ | ✅ | ✅ |
+| Reading from replicas in a cluster | ✅ | ✅ | ✅ |
+| Ring (sharding without a cluster) | ✅ | ✅ | ❌ |
+| Keys in different slots refused before sending | ✅ | ❌ (the server refuses) | ❌ (the server refuses) |
 
 ## Redis versions
 
@@ -299,9 +333,12 @@ Tested against Redis 6.2, 7.2, 7.4 and 8, and Valkey 8: the oldest Redis still i
 ```sh
 ./test.sh            # Redis 7.4 in Docker, every test, coverage must be 100%
 ./test.sh --all      # every supported version, one after the other
+KEEP=1 ./test.sh     # leaves the servers running, to run one file: binx test ring_test.bx
 ```
 
-`test.sh` starts a Redis with TLS and test users, a Sentinel and a three-node Cluster, all on 127.0.0.1, runs `binx test --coverage --min 100`, then the example. Pretend servers in `odd_test.bx` play what a real Redis rarely or never does (cut replies, unknown bytes, a server going away, a cluster answering oddly): each must end in a clear answer or a clear error.
+Every line of `redis.bx` must run in the tests, on every version but Redis 6.2: it has no sharded channels or functions, so the lines for them can't run there; every test must still pass on it.
+
+`test.sh` starts a Redis with TLS and test users, a Sentinel and a six-node Cluster (three masters, three replicas), all on 127.0.0.1, runs `binx test --coverage --min 100`, then the example. Pretend servers in `odd_test.bx` play what a real Redis rarely or never does (cut replies, unknown bytes, a server going away, a cluster answering oddly): each must end in a clear answer or a clear error.
 
 ## License
 
