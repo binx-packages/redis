@@ -142,11 +142,11 @@ fn serve(l: net.Listener, turns: List[String]) {
   heartbeats it's left out again.
 */
 fn test_a_shard_that_comes_and_goes() -> ! {
-  let r = redis.ring(["redis://:secret@127.0.0.1:56379/11", "redis://127.0.0.1:56441"], 1)?
+  let r = redis.ring(["redis://:secret@127.0.0.1:56379/11", "redis://127.0.0.1:27441"], 1)?
   assert_eq(r.masters()?.len(), 1)
   r.set("lone:shard", "yes")?
 
-  let l = net.listen(56441) ?? panic("port 56441 is taken")
+  let l = net.listen(27441) ?? panic("port 27441 is taken")
   spawn serve(l, ["%1\r\n+version\r\n+7.0.0\r\n", "+PONG\r\n", "+PONG\r\n"])
 
   var shards = 1
@@ -201,7 +201,7 @@ fn test_ring_failures() -> ! {
   }
 
   // Every shard gone: nothing serves the keys.
-  let r = redis.ring(["redis://127.0.0.1:56442"], 1) catch e {
+  let r = redis.ring(["redis://127.0.0.1:27442"], 1) catch e {
     // Expected: nothing listens there.
     assert(e.message.starts_with("redis: no shard of the ring answered"))
     return
