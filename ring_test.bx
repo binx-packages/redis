@@ -1,0 +1,210 @@
+// A ring: three databases of the test server (./test.sh, 127.0.0.1:56379)
+// as three shards, and pretend shards that come and go.
+
+import net
+import redis
+import time
+
+let SHARDS = ["redis://:secret@127.0.0.1:56379/11", "redis://:secret@127.0.0.1:56379/12", "redis://:secret@127.0.0.1:56379/13"]
+
+fn ring() -> redis.Conn {
+  match redis.ring(SHARDS, 2) {
+    err(e) -> panic(e.message)
+    ok(r) -> r
+  }
+}
+
+fn db(n: Int) -> redis.Conn {
+  match redis.connect("redis://:secret@127.0.0.1:56379/{n}") {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn code_of(r: redis.Reply!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> e.fields["code"] ?? e.message
+  }
+}
+
+// ------------------------------------------------------------ keys on every shard
+
+fn test_keys_spread_over_the_shards() -> ! {
+  let r = ring()
+  for i in 0..60 {
+    r.set("ring:{i}", "Sherbrooke {i}")?
+  }
+  for i in 0..60 {
+    assert_eq(r.get("ring:{i}")? ?? "", "Sherbrooke {i}")
+  }
+
+  // Each shard holds some, and together all of them.
+  var total = 0
+  for n in [11, 12, 13] {
+    let mine = db(n).scan("ring:*")?.len()
+    assert(mine > 0)
+    total += mine
+  }
+  assert_eq(total, 60)
+  assert_eq(r.scan("ring:*")?.len(), 60)
+  assert_eq(r.masters()?.len(), 3)
+
+  // A second ring over the same shards finds every key where the first put it.
+  let again = ring()
+  for i in 0..60 {
+    assert_eq(again.get("ring:{i}")? ?? "", "Sherbrooke {i}")
+  }
+  again.close()
+
+  // Keys of one command, a transaction or a script must share a slot.
+  assert_eq(code_of(r.do(["MGET", "ring:1", "ring:2"])), "CROSSSLOT")
+  r.set_many({"cart:\{9\}:items": "2", "cart:\{9\}:total": "30"})?
+  assert_eq(r.get_many(["cart:\{9\}:items", "cart:\{9\}:total"])?.len(), 2)
+  match r.multi([["SET", "ring:1", "a"], ["SET", "ring:2", "b"]]) {
+    ok(_) -> panic("a transaction across shards")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "CROSSSLOT")
+  }
+  r.multi([["INCR", "cart:\{9\}:items"], ["PING"], ["INCRBY", "cart:\{9\}:total", "15"]])?
+  assert_eq(r.get("cart:\{9\}:total")? ?? "", "45")
+  assert_eq(code_of(r.eval(redis.script("return 1"), ["ring:1", "ring:2"], [])), "CROSSSLOT")
+  assert_eq(code_of(r.do(["ZUNIONSTORE", "ring:out", "2", "ring:1", "ring:2"])), "CROSSSLOT")
+
+  // WATCH: the function's commands stay in the watched keys' slot.
+  r.watch(["cart:\{9\}:items"], fn(c: redis.Conn) -> List[List[String]]! {
+    [["INCR", "cart:\{9\}:items"]]
+  })?
+  match r.watch(["cart:\{9\}:items"], fn(c: redis.Conn) -> List[List[String]]! {
+    [["INCR", "ring:5"]]
+  }) {
+    ok(_) -> panic("a watched transaction across shards")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "CROSSSLOT")
+  }
+
+  for i in 0..60 {
+    r.delete(["ring:{i}"])?
+  }
+  r.delete(["cart:\{9\}:items", "cart:\{9\}:total"])?
+  r.close()
+  match r.get("ring:1") {
+    ok(_) -> panic("a closed ring answered")
+    err(e) -> assert_eq(e.message, "redis: the ring connection is closed")
+  }
+  time.sleep(600)
+}
+
+fn test_channels_on_a_ring() -> ! {
+  let r = ring()
+  let sub = r.subscribe(["ring:news", "ring:weather"])?
+  for ch in ["ring:news", "ring:weather"] {
+    var got = ""
+    for i in 0..50 {
+      r.publish(ch, "bonjour")?
+      match sub.receive_within(200) {
+        some(m) -> {
+          got = m.channel
+          break
+        }
+        none -> {}
+      }
+    }
+    assert_eq(got, ch)
+  }
+  sub.close()
+
+  // A pattern can't be followed across shards.
+  match r.subscribe(["ring:*"]) {
+    ok(_) -> panic("a pattern on a ring")
+    err(e) -> assert_eq(e.message, "redis: a ring can't follow the pattern \"ring:*\" across its shards: subscribe to it on each one (r.masters())")
+  }
+  r.close()
+}
+
+// ------------------------------------------------------------ shards that come and go
+
+fn serve(l: net.Listener, turns: List[String]) {
+  match l.accept() {
+    none -> return
+    some(c) -> {
+      for t in turns {
+        c.read_bytes()
+        c.write(t)
+      }
+      c.close()
+    }
+  }
+  l.close_listener()
+}
+
+/*
+  A shard that doesn't answer at first: left out. It starts answering
+  (twice), so it's taken in; then it goes away, and after three missed
+  heartbeats it's left out again.
+*/
+fn test_a_shard_that_comes_and_goes() -> ! {
+  let r = redis.ring(["redis://:secret@127.0.0.1:56379/11", "redis://127.0.0.1:56441"], 1)?
+  assert_eq(r.masters()?.len(), 1)
+  r.set("lone:shard", "yes")?
+
+  let l = net.listen(56441) ?? panic("port 56441 is taken")
+  spawn serve(l, ["%1\r\n+version\r\n+7.0.0\r\n", "+PONG\r\n", "+PONG\r\n"])
+
+  var shards = 1
+  for i in 0..40 {
+    shards = r.masters()?.len()
+    if shards == 2 {
+      break
+    }
+    time.sleep(100)
+  }
+  assert_eq(shards, 2)
+
+  for i in 0..60 {
+    shards = r.masters()?.len()
+    if shards == 1 {
+      break
+    }
+    time.sleep(100)
+  }
+  assert_eq(shards, 1)
+  assert_eq(r.get("lone:shard")? ?? "", "yes")
+  r.delete(["lone:shard"])?
+  r.close()
+}
+
+// ------------------------------------------------------------ failures
+
+fn test_ring_failures() -> ! {
+  match redis.ring(SHARDS, 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
+  }
+  match redis.ring([], 1) {
+    ok(_) -> panic("no shards")
+    err(e) -> assert_eq(e.message, "redis: a ring needs at least one shard")
+  }
+  match redis.ring(["redis://127.0.0.1:1/0", "redis://127.0.0.1:1"], 1) {
+    ok(_) -> panic("a shard twice")
+    err(e) -> assert_eq(e.message, "redis: the shard 127.0.0.1:1/0 is listed twice")
+  }
+  match redis.ring(["nope://x"], 1) {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.starts_with("redis: an address starts with"))
+  }
+  match redis.ring(["redis://127.0.0.1:1"], 1) {
+    ok(_) -> panic("no shard answers")
+    err(e) -> assert(e.message.starts_with("redis: no shard of the ring answered: redis: can't reach 127.0.0.1:1"))
+  }
+  match redis.ring(["redis://reader:reader@127.0.0.1:56379"], 1) {
+    ok(_) -> panic("no permission to read the command table")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "NOPERM")
+  }
+
+  // Every shard gone: nothing serves the keys.
+  let r = redis.ring(["redis://127.0.0.1:56442"], 1) catch e {
+    // Expected: nothing listens there.
+    assert(e.message.starts_with("redis: no shard of the ring answered"))
+    return
+  }
+  r.close()
+}

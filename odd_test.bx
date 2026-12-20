@@ -612,7 +612,7 @@ fn test_a_pretend_cluster() -> ! {
   assert_eq(text_or_error(none_served.do(["PING"])), "Unavailable CLUSTERDOWN: redis: no node of the cluster serves any slot")
   match none_served.subscribe(["news"]) {
     ok(_) -> panic("a subscription on a cluster without nodes")
-    err(e) -> assert_eq(e.message, "redis: no node of the cluster serves any slot")
+    err(e) -> assert_eq(e.message, "redis: no node of the cluster serves slot 5161")
   }
 
   let refused = listen(56424)
@@ -749,4 +749,22 @@ fn test_a_sharded_channel_that_keeps_moving() -> ! {
     err(e) -> assert_eq(e.message, "redis: the channels kept moving between nodes: k0")
   }
   c.close()
+}
+
+// A redirect to an address that isn't one: the command fails with it, and
+// so does asking for every master.
+fn test_a_redirect_to_nowhere() -> ! {
+  let a = listen(56435)
+  spawn serve(a, [
+    [hello(), one("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:56435\r\n"), one("*0\r\n")],
+    [hello(), one("-MOVED 58 x:y\r\n")],
+  ])
+  let r = redis.cluster(["redis://127.0.0.1:56435"], 1)?
+  assert_eq(text_or_error(r.do(["GET", "k126"])), "Invalid -: redis: \"x:y\" has no valid port")
+  match r.masters() {
+    ok(_) -> panic("a master at no address")
+    err(e) -> assert_eq(e.message, "redis: \"x:y\" has no valid port")
+  }
+
+  r.close()
 }

@@ -443,7 +443,7 @@ type Conn {
               let got = node.round(traced, [["ASKING".to_bytes()], cmds[i]], extra)?
               replies[i] = got[1]
             } else {
-              replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+              replies[i] = node.round(traced, [cmds[i]], extra)? [0]
             }
           }
           none -> {
@@ -452,7 +452,7 @@ type Conn {
             }
             time.sleep(50 * (tries + 1))
             let node = self.node_for(box, cmds[i])?
-            replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+            replies[i] = node.round(traced, [cmds[i]], extra)? [0]
           }
         }
         tries += 1
@@ -1035,13 +1035,9 @@ type Conn {
   // cluster passes messages on).
   fn subscribe(self, channels: List[String]) -> Subscriber! {
     match self.link {
-      Clustered(box) -> {
-        let nodes = masters_of(box)?
-        if nodes.len() == 0 {
-          return Unavailable("redis: no node of the cluster serves any slot", {"code": "CLUSTERDOWN"})
-        }
-        return start_subscribe(nodes[0].cfg, channels)
-      }
+      // Each channel on the node holding its slot (a cluster passes
+      // messages between nodes; a ring's shards don't).
+      Clustered(box) -> return start_sharded(self.cfg, box, channels, false)
       _ -> {}
     }
     start_subscribe(self.cfg, channels)
@@ -1051,10 +1047,10 @@ type Conn {
   // each on the master holding its slot, followed when the slot moves.
   fn subscribe_sharded(self, channels: List[String]) -> Subscriber! {
     match self.link {
-      Clustered(box) -> return start_sharded(self.cfg, box, channels)
+      Clustered(box) -> return start_sharded(self.cfg, box, channels, true)
       _ -> {}
     }
-    start_sharded(self.cfg, none, channels)
+    start_sharded(self.cfg, none, channels, true)
   }
 
   // Publishes to a sharded channel: how many subscribers got it.
@@ -1148,9 +1144,22 @@ type Conn {
   fn watch(self, keys: List[String], f: fn(Conn) -> List[List[String]]!) -> List[Reply!]! {
     match self.link {
       // In a cluster: on the node holding the keys (one hash slot).
+      // In a cluster or a ring: on the node holding the keys, and the
+      // function's commands must stay in their slot.
       Clustered(box) -> {
-        let node = self.master_for(box, as_bytes(prefixed(["WATCH"], keys)))?
-        return node.watch(keys, f)
+        let w = routed(box, as_bytes(prefixed(["WATCH"], keys)), true)?
+        let node = self.as_node(w.node)
+        let checked = fn(c: Conn) -> List[List[String]]! {
+          let cmds = f(c)?
+          for cmd in cmds {
+            let r = routed(box, as_bytes(cmd), true)?
+            if r.slot >= 0 and r.slot != w.slot {
+              return Invalid(CROSSED, {"code": "CROSSSLOT"})
+            }
+          }
+          cmds
+        }
+        return node.watch(keys, checked)
       }
       Pooled(box) -> {
         // One connection for the whole of it: WATCH holds on that one.
@@ -1188,7 +1197,19 @@ type Conn {
         if cmds.len() == 0 {
           return []
         }
-        let node = self.master_for(box, as_bytes(cmds[0]))?
+
+        // Every key in one slot: a ring's shard couldn't refuse the others.
+        var slot = -1
+        for c in cmds {
+          let r = routed(box, as_bytes(c), true)?
+          if r.slot >= 0 and slot >= 0 and r.slot != slot {
+            return Invalid(CROSSED, {"code": "CROSSSLOT"})
+          }
+          if r.slot >= 0 {
+            slot = r.slot
+          }
+        }
+        let node = if slot >= 0 { self.as_node(steer_ask(box, Slot(slot, true, channel()))?.node) } else { self.master_for(box, as_bytes(cmds[0]))? }
         return node.transact(cmds)
       }
       _ -> {}
@@ -2065,7 +2086,7 @@ enum Link {
         }
         Pooled(_) -> {}
         Clustered(_) -> {}
-      Clustered(_) -> {}
+        Clustered(_) -> {}
       }
       return got
     }
@@ -2452,10 +2473,12 @@ private fn without(xs: List[String], gone: List[String]) -> List[String] {
   waiting longer between tries (up to 2 s).
 */
 fn subscribe_sharded(url: String, channels: List[String]) -> Subscriber! {
-  start_sharded(parse_url(url)?, none, channels)
+  start_sharded(parse_url(url)?, none, channels, true)
 }
 
-private fn start_sharded(cfg: Config, box: Channel[Steer]?, channels: List[String]) -> Subscriber! {
+// With `sharded`, SSUBSCRIBE; without, SUBSCRIBE (PSUBSCRIBE for a
+// pattern) on the node holding each name's slot.
+private fn start_sharded(cfg: Config, box: Channel[Steer]?, channels: List[String], sharded: Bool) -> Subscriber! {
   if channels.len() == 0 {
     return Invalid("redis: subscribe to at least one channel")
   }
@@ -2478,11 +2501,11 @@ private fn start_sharded(cfg: Config, box: Channel[Steer]?, channels: List[Strin
       close_shards(p.owners)
       return Unavailable("redis: the channels kept moving between nodes: {p.left.join(", ")}")
     }
-    p = place(cfg, box, p.left, p.owners, p.placed, messages, hub)
+    p = place(cfg, box, sharded, p.left, p.owners, p.placed, messages, hub)
     tries += 1
   }
 
-  spawn sharded_hub(cfg, box, p.owners, p.placed, messages, hub)
+  spawn sharded_hub(cfg, box, sharded, p.owners, p.placed, messages, hub)
   Subscriber(messages, channel(), hub)
 }
 
@@ -2510,11 +2533,17 @@ type Opened {
   why: String
 }
 
-private fn resolve(cfg: Config, box: Channel[Steer]?, name: String) -> Shard! {
+private fn resolve(cfg: Config, box: Channel[Steer]?, sharded: Bool, name: String) -> Shard! {
   match box {
     none -> Shard("{cfg.host}:{cfg.port}", cfg)
     some(b) -> {
       let r = steer_ask(b, Slot(hash_slot(name.to_bytes()), true, channel()))?
+
+      // A pattern matches channels on every shard of a ring, which don't
+      // pass messages to each other (a cluster's nodes do).
+      if r.ring and not sharded and is_pattern(name) {
+        return Invalid("redis: a ring can't follow the pattern \"{name}\" across its shards: subscribe to it on each one (r.masters())")
+      }
       Shard("{r.node.cfg.host}:{r.node.cfg.port}", r.node.cfg)
     }
   }
@@ -2522,7 +2551,7 @@ private fn resolve(cfg: Config, box: Channel[Steer]?, name: String) -> Shard! {
 
 // Places channels on their nodes: on a node's listener when there is
 // one, else on a new connection, confirmed.
-private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners: Map[String, Channel[SubAsk]], placed: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) -> Placing {
+private fn place(cfg: Config, box: Channel[Steer]?, sharded: Bool, names: List[String], owners: Map[String, Channel[SubAsk]], placed: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) -> Placing {
   var p = Placing(owners, placed, [], none)
 
   // Grouped by node.
@@ -2530,7 +2559,7 @@ private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners:
   var groups: Map[String, List[String]] = {}
   var cfgs: Map[String, Config] = {}
   for n in names {
-    let s = resolve(cfg, box, n) catch e {
+    let s = resolve(cfg, box, sharded, n) catch e {
       p.left.push(n)
       p.failure = e
       continue
@@ -2558,7 +2587,7 @@ private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners:
       none -> {}
     }
 
-    let opened = open_shard(cfgs[addr] ?? cfg, g) catch e {
+    let opened = open_shard(cfgs[addr] ?? cfg, g, sharded) catch e {
       for n in g {
         p.left.push(n)
       }
@@ -2574,7 +2603,7 @@ private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners:
       some(c) -> {
         let mine = without(g, opened.moved)
         let own: Channel[SubAsk] = channel()
-        spawn shard_listener(c, mine, opened.rest, messages, own, hub, addr)
+        spawn shard_listener(c, mine, opened.rest, sharded, messages, own, hub, addr)
         p.owners[addr] = own
         for n in mine {
           p.placed[n] = addr
@@ -2589,12 +2618,12 @@ private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners:
 // A new connection to a node, SSUBSCRIBE for each channel (one by one: in
 // a cluster, one SSUBSCRIBE takes channels of one slot only), and each
 // answer read.
-private fn open_shard(cfg: Config, names: List[String]) -> Opened! {
+private fn open_shard(cfg: Config, names: List[String], sharded: Bool) -> Opened! {
   let conn = cfg.open()?
   let deadline = time.now_ms() + cfg.connect_timeout
   for n in names {
     // A failed send shows up as the read below failing.
-    send_shard(conn, "SSUBSCRIBE", n) catch unsent {}
+    send_shard(conn, verb_for(n, sharded, true), n) catch unsent {}
   }
   let got = conn.link.read(empty(), names.len(), deadline) catch e {
     conn.link.shut()
@@ -2621,6 +2650,16 @@ private fn open_shard(cfg: Config, names: List[String]) -> Opened! {
     return Opened(none, empty(), moved, why)
   }
   Opened(conn, got.rest, moved, why)
+}
+
+// SSUBSCRIBE for a sharded channel, PSUBSCRIBE for a pattern, else
+// SUBSCRIBE (and their UN... to stop).
+private fn verb_for(name: String, sharded: Bool, on: Bool) -> String {
+  let verb = if sharded { "SSUBSCRIBE" } else if is_pattern(name) { "PSUBSCRIBE" } else { "SUBSCRIBE" }
+  if on {
+    return verb
+  }
+  "{verb.slice(0, verb.len() - 9)}UNSUBSCRIBE"
 }
 
 private fn send_shard(conn: Conn, verb: String, name: String) -> ! {
@@ -2655,7 +2694,7 @@ private fn close_shards(owners: Map[String, Channel[SubAsk]]) {
 
 // The hub: the subscriber's asks, and the channels its listeners lost,
 // placed again.
-private fn sharded_hub(cfg: Config, box: Channel[Steer]?, first_owners: Map[String, Channel[SubAsk]], first_where: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) {
+private fn sharded_hub(cfg: Config, box: Channel[Steer]?, sharded: Bool, first_owners: Map[String, Channel[SubAsk]], first_where: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) {
   var owners = first_owners
   var placed = first_where
   var waiting: List[String] = []
@@ -2725,7 +2764,7 @@ private fn sharded_hub(cfg: Config, box: Channel[Steer]?, first_owners: Map[Stri
     }
 
     if waiting.len() > 0 {
-      let p = place(cfg, box, waiting, owners, placed, messages, hub)
+      let p = place(cfg, box, sharded, waiting, owners, placed, messages, hub)
       owners = p.owners
       placed = p.placed
       waiting = p.left
@@ -2736,7 +2775,7 @@ private fn sharded_hub(cfg: Config, box: Channel[Steer]?, first_owners: Map[Stri
 
 // One node's listener: its messages into the shared mailbox, and what it
 // can no longer hear back to the hub.
-private fn shard_listener(first: Conn, names: List[String], rest: Bytes, messages: Channel[Message], own: Channel[SubAsk], hub: Channel[HubAsk], addr: String) {
+private fn shard_listener(first: Conn, names: List[String], rest: Bytes, sharded: Bool, messages: Channel[Message], own: Channel[SubAsk], hub: Channel[HubAsk], addr: String) {
   let conn = first
   var listening = names
   var buf = rest
@@ -2753,7 +2792,7 @@ private fn shard_listener(first: Conn, names: List[String], rest: Bytes, message
           match ask {
             Listen(more) -> {
               for n in more {
-                send_shard(conn, "SSUBSCRIBE", n) catch e {}
+                send_shard(conn, verb_for(n, sharded, true), n) catch e {}
                 pending.push(n)
                 listening.push(n)
               }
@@ -2761,7 +2800,7 @@ private fn shard_listener(first: Conn, names: List[String], rest: Bytes, message
             Unlisten(gone) -> {
               listening = without(listening, gone)
               for n in gone {
-                send_shard(conn, "SUNSUBSCRIBE", n) catch e {}
+                send_shard(conn, verb_for(n, sharded, false), n) catch e {}
               }
             }
             Close -> {
@@ -2811,9 +2850,9 @@ private fn shard_listener(first: Conn, names: List[String], rest: Bytes, message
             _ -> {
               let xs = p.reply.list()
               let kind = if xs.len() > 1 { xs[0].text() ?? "" } else { "" }
-              if kind == "ssubscribe" {
+              if kind == "ssubscribe" or kind == "subscribe" or kind == "psubscribe" {
                 pending = without_first(pending)
-              } else if kind == "sunsubscribe" {
+              } else if kind.ends_with("unsubscribe") {
                 // Not asked for: the server let it go (its slot moved).
                 let n = xs[1].text() ?? ""
                 if has_text(listening, n) {
@@ -3141,10 +3180,182 @@ fn cluster(urls: List[String], size: Int) -> Conn! {
     first.close()
 
     let box: Channel[Steer] = channel()
-    spawn steer(box, first.cfg, size, map, keys)
+    spawn steer(box, first.cfg, size, map, keys, none)
     return Conn(Clustered(box), first.cfg, first.version, first.protocol, -1, none)
   }
   Unavailable("redis: no node of the cluster answered: {last}")
+}
+
+// ================================================================ ring
+
+// Keys in more than one slot, where one node must hold them all.
+let CROSSED = "redis: these keys must share a hash slot: give them the same \{tag\}, like cart:\{42\}:items and cart:\{42\}:total"
+
+/*
+  A ring: keys spread over servers that know nothing of each other, by a
+  hash of each key's slot (as go-redis's Ring does). For caches: when a
+  shard stops answering, its keys go to the others until it's back, and
+  what it held is out of reach meanwhile.
+
+    let r = redis.ring(["redis://:secret@cache-1:6379", "redis://:secret@cache-2:6379"], 10)
+
+  Every client of the same shards puts each key on the same one: the
+  choice depends only on the shard names ("host:port/db") and which of
+  them answer. Keys sharing a {tag} share a shard, so a transaction, a
+  script or MGET across them works; keys in different slots are refused
+  (CROSSSLOT), since one shard couldn't hold them all.
+
+  A heartbeat pings every shard twice a second: three missed answers in a
+  row take a shard out, one answer puts it back.
+*/
+fn ring(urls: List[String], size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+  if urls.len() == 0 {
+    return Invalid("redis: a ring needs at least one shard")
+  }
+
+  var parsed: List[Config] = []
+  var cfgs: Map[String, Config] = {}
+  var names: List[String] = []
+  for url in urls {
+    let c = parse_url(url)?
+    let name = "{c.host}:{c.port}/{c.db}"
+    if cfgs.has(name) {
+      return Invalid("redis: the shard {name} is listed twice")
+    }
+    parsed.push(c)
+    cfgs[name] = c
+    names.push(name)
+  }
+
+  // Which shards answer, and the key table from the first that does.
+  var up: Map[String, Bool] = {}
+  var down: List[String] = []
+  var table = KeyTable({}, {}, {}, {}, {})
+  var first: Conn? = none
+  var last = ""
+  for i in 0..parsed.len() {
+    let c = parsed[i].open() catch e {
+      up[names[i]] = false
+      down.push(names[i])
+      last = e.message
+      continue
+    }
+    up[names[i]] = true
+    match first {
+      none -> {
+        table = key_table(c) catch e {
+          c.close()
+          return e
+        }
+        first = c
+      }
+      some(_) -> {}
+    }
+    c.close()
+  }
+
+  match first {
+    none -> return Unavailable("redis: no shard of the ring answered: {last}")
+    some(c) -> {
+      let box: Channel[Steer] = channel()
+      spawn steer(box, c.cfg, size, SlotMap(ring_map(up), {}), table, Ring(cfgs, names))
+      spawn heartbeat(box, names, down)
+      return Conn(Clustered(box), c.cfg, c.version, c.protocol, -1, none)
+    }
+  }
+}
+
+// Every slot's shard: of the shards that answer, the one whose hash with
+// the slot is highest (rendezvous hashing: a shard going away moves only
+// its own slots).
+private fn ring_map(up: Map[String, Bool]) -> List[String] {
+  var live: List[String] = []
+  var bases: List[Int] = []
+  for n in up.keys() {
+    if up[n] ?? false {
+      live.push(n)
+      bases.push(fnv32(n))
+    }
+  }
+
+  var map: List[String] = []
+  for slot in 0..16384 {
+    var best = ""
+    var top = -1
+    for i in 0..live.len() {
+      let h = mix32(bases[i] ^ slot)
+      if h > top {
+        top = h
+        best = live[i]
+      }
+    }
+    map.push(best)
+  }
+  map
+}
+
+// FNV-1a, 32 bits.
+private fn fnv32(s: String) -> Int {
+  var h = 2166136261
+  let b = s.to_bytes()
+  for i in 0..b.len() {
+    h = ((h ^ b.byte(i)) * 16777619) & 4294967295
+  }
+  h
+}
+
+// Spreads a number's bits over 32 bits.
+private fn mix32(v: Int) -> Int {
+  var x = v & 4294967295
+  x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+  x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+  x ^ (x >> 16)
+}
+
+// Pings every shard twice a second; tells the ring's process which stop
+// answering (three misses in a row) and which answer again. Ends when the
+// ring is closed.
+private fn heartbeat(box: Channel[Steer], names: List[String], down: List[String]) {
+  var misses: Map[String, Int] = {}
+  for n in down {
+    misses[n] = 3
+  }
+
+  while true {
+    time.sleep(500)
+    for n in names {
+      var alive = false
+      match steer_ask(box, At(n, channel())) {
+        err(e) -> {
+          if (e.fields["closed"] ?? "") == "yes" {
+            return
+          }
+        }
+        ok(r) -> {
+          match r.node.with_timeout(1000).ping() {
+            ok(_) -> alive = true
+            err(e) -> {}
+          }
+        }
+      }
+
+      let before = misses[n] ?? 0
+      if alive {
+        if before >= 3 {
+          box.send(Up(n))
+        }
+        misses[n] = 0
+      } else {
+        misses[n] = before + 1
+        if before + 1 == 3 {
+          box.send(Down(n))
+        }
+      }
+    }
+  }
 }
 
 // What the cluster's process is asked.
@@ -3168,6 +3379,10 @@ enum Steer {
   // A MOVED answer: `slot` is at `addr` now (and the map is read again).
   Moved(slot: Int, addr: String)
 
+  // A ring's shard stopped answering, or answers again.
+  Down(name: String)
+  Up(name: String)
+
   // Close everything.
   Leave
 }
@@ -3178,6 +3393,15 @@ type Routed {
 
   // A read-only command (it may go to a replica).
   read: Bool
+
+  // The node is a ring's shard.
+  ring: Bool
+}
+
+// A ring: each shard's settings, by name ("host:port/db").
+type Ring {
+  cfgs: Map[String, Config]
+  names: List[String]
 }
 
 // Where each slot is: its master's address ("" for none), and each
@@ -3191,18 +3415,34 @@ type SlotMap {
 // "xgroup|create").
 type KeyTable {
   first: Map[String, Int]
+  last: Map[String, Int]
+  step: Map[String, Int]
   movable: Map[String, Bool]
   readonly: Map[String, Bool]
 }
 
 // The cluster's process: the slot map, a pool per node, and the key table.
-private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap, keys: KeyTable) {
+private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap, keys: KeyTable, ring: Ring?) {
   var map = first_map.slots
   var replicas = first_map.replicas
   var turn = 0
   var nodes: Map[String, Conn] = {}
   var refreshed = time.now_ms()
   var closed = false
+  var is_ring = false
+
+  // A ring's shards that answer.
+  var up: Map[String, Bool] = {}
+  match ring {
+    some(rg) -> {
+      is_ring = true
+      for n in rg.names {
+        up[n] = has_text(distinct(map), n)
+      }
+    }
+    none -> {}
+  }
+  let what = if is_ring { "ring" } else { "cluster" }
 
   while true {
     let ask = box.receive() ?? Leave
@@ -3211,10 +3451,10 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
     // does: a send to a closed channel would stop the sender).
     if closed {
       match reply_of(ask) {
-        some(r) -> r.send(Unavailable("redis: the cluster connection is closed"))
+        some(r) -> r.send(Unavailable("redis: the {what} connection is closed", {"closed": "yes"}))
         none -> {
           match ask {
-            Masters(r) -> r.send(Unavailable("redis: the cluster connection is closed"))
+            Masters(r) -> r.send(Unavailable("redis: the {what} connection is closed", {"closed": "yes"}))
             _ -> {}
           }
         }
@@ -3233,7 +3473,29 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
       Route(args, p, r) -> {
         let at = key_index(args, keys)
         slot = if at >= 0 { hash_slot(args[at]) } else { at }
-        addr = if at >= 0 { map[slot] } else { any_master(map) }
+
+        // A ring's shards don't pass messages on: PUBLISH goes to the
+        // channel's shard.
+        let name = (args[0].to_string() ?? "").lower()
+        if is_ring and name == "publish" and args.len() > 1 {
+          slot = hash_slot(args[1])
+        }
+
+        // Every key in one slot (a cluster's node checks it too; a ring's
+        // shard can't).
+        let slots = key_slots(args, keys)
+        var crossed = false
+        for s in slots {
+          if s != slots[0] {
+            crossed = true
+          }
+        }
+        if crossed {
+          r.send(Invalid(CROSSED, {"code": "CROSSSLOT"}))
+          continue
+        }
+
+        addr = if slot >= 0 { map[slot] } else { any_master(map) }
         read = keys.readonly[command_key(args, keys)] ?? false
         primary = p
         reply = r
@@ -3256,7 +3518,11 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
         var out: List[Conn] = []
         var failed: Error? = none
         for a in distinct(map) {
-          match node_at(nodes, cfg, size, a) {
+          let ncfg = node_cfg(cfg, ring, a) catch e {
+            failed = e
+            continue
+          }
+          match pool_at(nodes, ncfg, size, a) {
             ok(c) -> {
               nodes[a] = c
               out.push(c)
@@ -3287,6 +3553,16 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
         }
       }
 
+      Down(n) -> {
+        up[n] = false
+        map = ring_map(up)
+      }
+
+      Up(n) -> {
+        up[n] = true
+        map = ring_map(up)
+      }
+
       Leave -> {
         for a in nodes.keys() {
           match nodes[a] {
@@ -3304,7 +3580,7 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
       some(r) -> {
         if addr == "" {
           let which = if slot >= 0 { "slot {slot}" } else { "any slot" }
-          r.send(Unavailable("redis: no node of the cluster serves {which}", {"code": "CLUSTERDOWN"}))
+          r.send(Unavailable("redis: no node of the {what} serves {which}", {"code": "CLUSTERDOWN"}))
           continue
         }
         // A read, when reads may go to replicas: the next replica in
@@ -3319,7 +3595,7 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
             match node_at(nodes, rc, size, at) {
               ok(c) -> {
                 nodes[at] = c
-                r.send(Routed(c, slot, read))
+                r.send(Routed(c, slot, read, false))
                 sent = true
                 break
               }
@@ -3332,10 +3608,14 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
           }
         }
 
-        match node_at(nodes, cfg, size, addr) {
+        let ncfg = node_cfg(cfg, ring, addr) catch e {
+          r.send(e)
+          continue
+        }
+        match pool_at(nodes, ncfg, size, addr) {
           ok(c) -> {
             nodes[addr] = c
-            r.send(Routed(c, slot, read))
+            r.send(Routed(c, slot, read, is_ring))
           }
           err(e) -> r.send(e)
         }
@@ -3346,16 +3626,30 @@ private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap
 
 // The pool to the node at `addr`: the one in `nodes`, or a new one.
 private fn node_at(nodes: Map[String, Conn], cfg: Config, size: Int, addr: String) -> Conn! {
-  match nodes[addr] {
-    some(c) -> return c
+  pool_at(nodes, node_cfg(cfg, none, addr)?, size, addr)
+}
+
+// A node's settings: a ring's shard's own, or a cluster node's address
+// with the cluster's settings.
+private fn node_cfg(cfg: Config, ring: Ring?, addr: String) -> Config! {
+  match ring {
+    some(rg) -> return rg.cfgs[addr] ?? cfg
     none -> {}
   }
-
   let hp = host_port(addr, 6379)?
   var c = cfg
   c.host = hp.host
   c.port = hp.port
-  let first = c.open()?
+  c
+}
+
+// The pool for `key` in `nodes`, or a new one with `cfg`.
+private fn pool_at(nodes: Map[String, Conn], cfg: Config, size: Int, key: String) -> Conn! {
+  match nodes[key] {
+    some(c) -> return c
+    none -> {}
+  }
+  let first = cfg.open()?
 
   let pbox: Channel[Ask] = channel()
   spawn keep(pbox, first.cfg, size, first)
@@ -3446,7 +3740,7 @@ private fn node_addr(c: Conn, node: List[Reply]) -> String {
 // Every command's first key position, from COMMAND (subcommands too, as
 // "xgroup|create", on Redis 7).
 private fn key_table(c: Conn) -> KeyTable! {
-  var t = KeyTable({}, {}, {})
+  var t = KeyTable({}, {}, {}, {}, {})
   var todo = c.do(["COMMAND"])?.list()
 
   while todo.len() > 0 {
@@ -3458,6 +3752,8 @@ private fn key_table(c: Conn) -> KeyTable! {
       }
       let name = (xs[0].text() ?? "").lower()
       t.first[name] = xs[3].int() ?? 0
+      t.last[name] = xs[4].int() ?? 0
+      t.step[name] = xs[5].int() ?? 0
       for f in xs[2].list() {
         let flag = f.text() ?? ""
         if flag == "movablekeys" {
@@ -3492,15 +3788,50 @@ private fn key_index(args: List[Bytes], t: KeyTable) -> Int {
     return if n > 0 and args.len() > 3 { 3 } else { -1 }
   }
 
+  // Keys only the server can find (ZUNIONSTORE's after its count, XREAD's
+  // after STREAMS) go first: the table's first key may not be all of them.
   let key = command_key(args, t)
+  if t.movable[key] ?? false {
+    return -2
+  }
   let at = t.first[key] ?? 0
   if at > 0 and at < args.len() {
     return at
   }
-  if t.movable[key] ?? false {
-    return -2
-  }
   -1
+}
+
+// The slots of a command's keys (none for a command without keys; a key
+// only the server can find isn't counted).
+private fn key_slots(args: List[Bytes], t: KeyTable) -> List[Int] {
+  var out: List[Int] = []
+  let name = (args[0].to_string() ?? "").lower()
+
+  var from = 0
+  var to = -1
+  var step = 1
+  if name == "eval" or name == "evalsha" or name == "eval_ro" or name == "evalsha_ro" or name == "fcall" or name == "fcall_ro" {
+    if args.len() > 2 {
+      from = 3
+      to = 2 + ((args[2].to_string() ?? "0").to_int() ?? 0)
+    }
+  } else {
+    let key = command_key(args, t)
+    from = t.first[key] ?? 0
+    let last = t.last[key] ?? 0
+    to = if last < 0 { args.len() + last } else { last }
+    step = t.step[key] ?? 1
+  }
+
+  if from < 1 or step < 1 {
+    return out
+  }
+  var i = from
+  while i <= to and i < args.len() {
+    out.push(hash_slot(args[i]))
+    i += step
+  }
+  out
 }
 
 // A command's name in the key table: "object|encoding" for a subcommand
@@ -3550,9 +3881,14 @@ private fn hash_slot(key: Bytes) -> Int {
 private fn routed(box: Channel[Steer], args: List[Bytes], primary: Bool) -> Routed! {
   let r = steer_ask(box, Route(args, primary, channel()))?
 
-  // The server says where the key is.
+  // The server says where the keys are.
   if r.slot == -2 {
-    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)?[0].list()
+    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)? [0].list()
+    for k in keys {
+      if hash_slot(k.bytes() ?? empty()) != hash_slot(keys[0].bytes() ?? empty()) {
+        return Invalid(CROSSED, {"code": "CROSSSLOT"})
+      }
+    }
     if keys.len() > 0 {
       let read = not primary and r.read
       return steer_ask(box, Slot(hash_slot(keys[0].bytes() ?? empty()), not read, channel()))
