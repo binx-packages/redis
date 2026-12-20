@@ -26,7 +26,7 @@ fi
 
 image=${REDIS_IMAGE:-redis:7.4-alpine}
 name=binx-redis-test
-docker rm -f "$name" "$name-sentinel" "$name-cluster" >/dev/null 2>&1 || true
+docker rm -fv "$name" "$name-sentinel" "$name-cluster" >/dev/null 2>&1 || true
 
 # Both on the host's network, so the address the sentinel gives for the
 # master (127.0.0.1:56379) is one the tests can reach.
@@ -62,7 +62,7 @@ docker run -d --name "$name-cluster" --network host "$image" sh -c '
 
 # KEEP=1 leaves the servers running afterwards, to run single test files.
 if [ -z "${KEEP:-}" ]; then
-  trap 'docker rm -f "$name" "$name-sentinel" "$name-cluster" >/dev/null 2>&1' EXIT
+  trap 'docker rm -fv "$name" "$name-sentinel" "$name-cluster" >/dev/null 2>&1' EXIT
 fi
 
 i=0
