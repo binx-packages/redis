@@ -262,6 +262,7 @@ type Conn {
     match self.link {
       Pooled(box) -> box.send(Shut)
       Clustered(box) -> box.send(Leave)
+      Cached(box) -> box.send(Off)
       _ -> self.link.shut()
     }
   }
@@ -317,6 +318,7 @@ type Conn {
         return out
       }
       Clustered(box) -> return self.cluster_round(box, traced, cmds, extra)
+      Cached(box) -> return self.cached_round(box, traced, cmds, extra)
       _ -> {}
     }
 
@@ -461,6 +463,54 @@ type Conn {
     replies
   }
 
+  /*
+    A command through the cache: an answer it holds, or the pool's, kept
+    for next time (unless a key it read changed meanwhile). Pipelines,
+    writes and commands whose answer changes by itself (TTL, a random
+    member) go to the pool.
+  */
+  private fn cached_round(self, box: Channel[CacheAsk], traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    if cmds.len() != 1 or extra != 0 {
+      return self.through(cache_pool(box)?).round(traced, cmds, extra)
+    }
+
+    let reply: Channel[Lookup!] = channel()
+    box.send(Get(cmds[0], reply))
+    // The cache's process always answers.
+    match (reply.receive() ?? Unavailable("redis: the cache is closed"))? {
+      Hit(v) -> return [v]
+      Miss(token, pool) -> {
+        let got = self.through(pool).round(traced, cmds, extra) catch e {
+          box.send(Forget(token))
+          return e
+        }
+        box.send(Store(token, got[0]))
+        return got
+      }
+      Pass(pool) -> return self.through(pool).round(traced, cmds, extra)
+    }
+  }
+
+  // The cache's pool, with this connection's time limit and tracer.
+  private fn through(self, pool: Conn) -> Conn {
+    var p = pool
+    p.cfg.timeout = self.cfg.timeout
+    p.tracer = self.tracer
+    p
+  }
+
+  // How the cache is doing: none when this connection has no cache.
+  fn cache_stats(self) -> CacheStats? {
+    match self.link {
+      Cached(box) -> {
+        let reply: Channel[CacheStats] = channel()
+        box.send(Stats(reply))
+        return reply.receive()
+      }
+      _ -> return none
+    }
+  }
+
   // A connection from the pool, with this one's time limit and tracer
   // (set on the pool with with_timeout and traced).
   private fn lend_from(self, box: Channel[Ask]) -> Conn! {
@@ -483,7 +533,7 @@ type Conn {
       self.link.shut()
       return e
     }
-    let got = self.link.read(empty(), n, deadline) catch e {
+    let got = self.link.read(empty(), n, deadline, false) catch e {
       if broken(e) {
         self.link.shut()
       }
@@ -1161,6 +1211,8 @@ type Conn {
         }
         return node.watch(keys, checked)
       }
+      // The cache's pool, which lends one connection for all of it.
+      Cached(box) -> return self.through(cache_pool(box)?).watch(keys, f)
       Pooled(box) -> {
         // One connection for the whole of it: WATCH holds on that one.
         let c = self.lend_from(box)?
@@ -1825,6 +1877,10 @@ type Config {
   // This connection reads from a replica (READONLY after logging in).
   readonly: Bool
 
+  // Client-side caching: the id of the connection that hears which keys
+  // changed (CLIENT TRACKING ON REDIRECT after logging in); 0 for none.
+  track: Int
+
   // Opens a connection with these settings, and logs in.
   fn open(self) -> Conn! {
     if self.master != "" {
@@ -2015,6 +2071,17 @@ private fn login(conn: Conn, deadline: Int) -> Conn! {
     }
   }
 
+  // Client-side caching: the server tells that connection which of the
+  // keys read here changed.
+  if conn.cfg.track > 0 {
+    match ask(conn, ["CLIENT", "TRACKING", "ON", "REDIRECT", "{conn.cfg.track}"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
   // A cluster replica answers reads only after READONLY.
   if conn.cfg.readonly {
     match ask(conn, ["READONLY"], deadline)? {
@@ -2031,7 +2098,7 @@ private fn login(conn: Conn, deadline: Int) -> Conn! {
 // replies.
 private fn ask(conn: Conn, args: List[String], deadline: Int) -> Reply! {
   conn.link.send(encode(as_bytes(args)))?
-  let got = conn.link.read(empty(), 1, deadline)?
+  let got = conn.link.read(empty(), 1, deadline, false)?
   got.replies[0]
 }
 
@@ -2041,6 +2108,7 @@ enum Link {
   Secure(c: tls.Conn)
   Pooled(box: Channel[Ask])
   Clustered(box: Channel[Steer])
+  Cached(box: Channel[CacheAsk])
 
   // Sends `data`, or fails: the connection is closed, and can't be used.
   fn send(self, data: Bytes) -> ! {
@@ -2049,8 +2117,7 @@ enum Link {
     match self {
       Plain(c) -> sent = c.write_bytes(data)
       Secure(c) -> sent = c.write_bytes(data)
-      Pooled(_) -> {}
-      Clustered(_) -> {}
+      _ -> {}
     }
 
     if not sent {
@@ -2063,8 +2130,7 @@ enum Link {
     match self {
       Plain(c) -> c.close()
       Secure(c) -> c.close()
-      Pooled(_) -> {}
-      Clustered(_) -> {}
+      _ -> {}
     }
   }
 
@@ -2084,9 +2150,7 @@ enum Link {
         Secure(c) -> got = c.read_bytes_within(left) catch late {
           return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
         }
-        Pooled(_) -> {}
-        Clustered(_) -> {}
-        Clustered(_) -> {}
+        _ -> {}
       }
       return got
     }
@@ -2094,15 +2158,17 @@ enum Link {
     match self {
       Plain(c) -> got = c.read_bytes()
       Secure(c) -> got = c.read_bytes()
-      Pooled(_) -> {}
-      Clustered(_) -> {}
+      _ -> {}
     }
     got
   }
 
   // Reads until `n` whole replies came, starting with the bytes already
   // in `rest`: the replies, and what came after them.
-  fn read(self, rest: Bytes, n: Int, deadline: Int) -> Got! {
+  // Without `pushes`, what the server sends unasked (RESP3 pushes: an
+  // invalidation, a tracking notice) is skipped: it isn't a command's
+  // reply, and taking it for one would shift every reply after it.
+  fn read(self, rest: Bytes, n: Int, deadline: Int, pushes: Bool) -> Got! {
     var buf = rest
     var replies: List[Reply] = []
     var at = 0
@@ -2112,8 +2178,15 @@ enum Link {
       while replies.len() < n {
         match parse(buf, at) {
           some(p) -> {
-            replies.push(p.reply)
             at = p.next
+            match p.reply {
+              Pushed(_) -> {
+                if pushes {
+                  replies.push(p.reply)
+                }
+              }
+              _ -> replies.push(p.reply)
+            }
           }
           none -> break
         }
@@ -2176,7 +2249,7 @@ private fn start_subscribe(cfg: Config, channels: List[String]) -> Subscriber! {
   let deadline = time.now_ms() + cfg.connect_timeout
   // A failed send shows up as the read below failing.
   send_listen(conn, channels, true) catch unsent {}
-  let got = conn.link.read(empty(), channels.len(), deadline) catch e {
+  let got = conn.link.read(empty(), channels.len(), deadline, true) catch e {
     conn.link.shut()
     return e
   }
@@ -2625,7 +2698,7 @@ private fn open_shard(cfg: Config, names: List[String], sharded: Bool) -> Opened
     // A failed send shows up as the read below failing.
     send_shard(conn, verb_for(n, sharded, true), n) catch unsent {}
   }
-  let got = conn.link.read(empty(), names.len(), deadline) catch e {
+  let got = conn.link.read(empty(), names.len(), deadline, true) catch e {
     conn.link.shut()
     return e
   }
@@ -2892,6 +2965,466 @@ private fn without_first(xs: List[String]) -> List[String] {
     out.push(xs[i])
   }
   out
+}
+
+// ================================================================ client-side caching
+
+/*
+  Reads answered from the program's memory, kept right by the server
+  (Redis 6's client tracking): it tells the cache which keys changed, and
+  their answers are dropped before anyone reads them again.
+
+    let r = redis.cached("redis://localhost:6379", 10, 10_000)?      // a pool of 10, up to 10,000 answers
+    r.get("city:42")?        // asks the server
+    r.get("city:42")?        // answered from memory, until city:42 changes
+    r.cache_stats()          // hits, misses, answers held
+
+  Only single commands that read keys are kept (GET, HGETALL, LRANGE,
+  ...); writes, pipelines, transactions, and reads whose answer changes by
+  itself (TTL, SRANDMEMBER) always go to the server.
+
+  A connection of the cache's own hears the changes (CLIENT TRACKING ON
+  REDIRECT, on __redis__:invalidate). When it drops, the server can't
+  tell the cache anything: every answer is dropped, and the cache starts
+  again with new connections.
+
+  An answer fetched while one of its keys changed is never kept: the
+  change is noted against the fetch still on its way.
+*/
+fn cached(url: String, size: Int, max_keys: Int) -> Conn! {
+  start_cache(parse_url(url)?, size, max_keys)
+}
+
+private fn start_cache(cfg: Config, size: Int, max_keys: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+  if max_keys < 1 {
+    return Invalid("redis: a cache holds at least 1 answer, got {max_keys}")
+  }
+
+  let box: Channel[CacheAsk] = channel()
+  let first = track(cfg, size, box, 1)?
+  let keys = key_table(first.pool) catch e {
+    first.pool.close()
+    first.inval.link.shut()
+    return e
+  }
+  spawn cache_keeper(box, cfg, size, Memory({}, {}, {}, [], 0, max_keys), keys, first)
+
+  var c = first.pool.cfg
+  c.track = 0
+  Conn(Cached(box), c, first.pool.version, first.pool.protocol, -1, none)
+}
+
+// What the cache's process is asked.
+enum CacheAsk {
+  // An answer for a command: the cache's, or the pool to ask.
+  Get(args: List[Bytes], reply: Channel[Lookup!])
+
+  // The pool (for what isn't cached).
+  Pool(reply: Channel[Conn!])
+
+  // A fetch's answer, to keep; or forget it (it failed).
+  Store(token: Int, value: Reply)
+  Forget(token: Int)
+
+  // From the connection hearing changes: these keys changed; everything
+  // did (FLUSHALL); or the connection dropped. `round` tells an old
+  // connection's late news from the current one's.
+  Changed(round: Int, keys: List[String])
+  Everything(round: Int)
+  Broken(round: Int)
+
+  Stats(reply: Channel[CacheStats])
+  Off
+}
+
+enum Lookup {
+  Hit(value: Reply)
+
+  // Not held: ask the pool, then Store(token, ...).
+  Miss(token: Int, pool: Conn)
+
+  // Not cached at all.
+  Pass(pool: Conn)
+}
+
+// How the cache is doing.
+type CacheStats {
+  hits: Int
+  misses: Int
+  answers: Int
+}
+
+// The connections of one round of tracking.
+type Tracked {
+  pool: Conn
+  inval: Conn
+  round: Int
+}
+
+// A fetch on its way: its answer's name, its keys, and whether one of
+// them changed meanwhile.
+type Fetch {
+  answer: String
+  keys: List[String]
+  stale: Bool
+}
+
+// The answers held, oldest first.
+type Memory {
+  answers: Map[String, Reply]
+  keys_of: Map[String, List[String]]
+  by_key: Map[String, List[String]]
+  order: List[String]
+  head: Int
+  max: Int
+
+  var fn put(self, a: String, keys: List[String], v: Reply) {
+    if not self.answers.has(a) {
+      self.order.push(a)
+    }
+    self.answers[a] = v
+    self.keys_of[a] = keys
+    for k in keys {
+      var holders = self.by_key[k] ?? []
+      if not has_text(holders, a) {
+        holders.push(a)
+      }
+      self.by_key[k] = holders
+    }
+
+    // Over the limit: the oldest answers go.
+    while self.answers.len() > self.max {
+      let old = self.order[self.head]
+      self.head += 1
+      self.forget(old)
+    }
+
+    // The order list, without what's gone, once it holds mostly that.
+    if self.head > self.max {
+      var kept: List[String] = []
+      for i in self.head..self.order.len() {
+        kept.push(self.order[i])
+      }
+      self.order = kept
+      self.head = 0
+    }
+  }
+
+  var fn forget(self, a: String) {
+    for k in self.keys_of[a] ?? [] {
+      let left = without(self.by_key[k] ?? [], [a])
+      if left.len() == 0 {
+        self.by_key.remove(k)
+      } else {
+        self.by_key[k] = left
+      }
+    }
+    self.answers.remove(a)
+    self.keys_of.remove(a)
+  }
+
+  // A key changed: every answer that read it goes.
+  var fn changed(self, k: String) {
+    for a in self.by_key[k] ?? [] {
+      self.forget(a)
+    }
+  }
+
+  var fn clear(self) {
+    self.answers = {}
+    self.keys_of = {}
+    self.by_key = {}
+    self.order = []
+    self.head = 0
+  }
+}
+
+// Opens the connection hearing changes (RESP2, subscribed to
+// __redis__:invalidate) and a pool whose connections report to it.
+private fn track(cfg: Config, size: Int, box: Channel[CacheAsk], round: Int) -> Tracked! {
+  var icfg = cfg
+  icfg.protocol = 2
+  icfg.track = 0
+  let inval = icfg.open()?
+
+  let id = inval.do(["CLIENT", "ID"]) catch e {
+    inval.link.shut()
+    return e
+  }
+  let deadline = time.now_ms() + cfg.connect_timeout
+  // A failed send shows up as the read below failing.
+  send_listen(inval, ["__redis__:invalidate"], true) catch unsent {}
+  let got = inval.link.read(empty(), 1, deadline, true) catch e {
+    inval.link.shut()
+    return e
+  }
+
+  var pcfg = cfg
+  pcfg.track = id.int() ?? 0
+  let pool = pool_at({}, pcfg, size, "") catch e {
+    inval.link.shut()
+    return e
+  }
+  spawn changes(inval, got.rest, box, round)
+  Tracked(pool, inval, round)
+}
+
+// The connection hearing changes: each message names the keys that
+// changed (none: everything did), passed on to the cache.
+private fn changes(conn: Conn, rest: Bytes, box: Channel[CacheAsk], round: Int) {
+  var buf = rest
+  while true {
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          let xs = p.reply.list()
+          if xs.len() == 3 and (xs[0].text() ?? "") == "message" {
+            if xs[2].is_nil() {
+              box.send(Everything(round))
+            } else {
+              box.send(Changed(round, xs[2].strings()))
+            }
+          }
+        }
+      }
+    }
+    buf = buf.slice(at, buf.len())
+
+    // Without a time limit, reading fails only by the server closing.
+    match conn.link.recv(0) ?? none {
+      some(chunk) -> buf = buf + chunk
+      none -> {
+        conn.link.shut()
+        box.send(Broken(round))
+        return
+      }
+    }
+  }
+}
+
+// Commands never cached, though they only read: their answer changes by
+// itself (time passing, chance) or isn't the keys' content.
+let NEVER_CACHED = ["ttl", "pttl", "expiretime", "pexpiretime", "srandmember", "hrandfield", "zrandmember", "touch", "object", "memory", "eval_ro", "evalsha_ro", "fcall_ro", "dump"]
+
+// The keys a command reads, when its answer can be cached: none when it
+// can't.
+private fn cacheable(args: List[Bytes], t: KeyTable) -> List[String]? {
+  let name = (args[0].to_string() ?? "").lower()
+  let key = command_key(args, t)
+  if not (t.readonly[key] ?? false) or (t.movable[key] ?? false) or has_text(NEVER_CACHED, name) {
+    return none
+  }
+
+  var out: List[String] = []
+  for i in key_positions(args, t) {
+    match args[i].to_string() {
+      some(k) -> out.push(k)
+      // A key that isn't text: the server's news couldn't name it.
+      none -> return none
+    }
+  }
+  if out.len() == 0 {
+    return none
+  }
+  out
+}
+
+// An answer's name: each argument's length and bytes.
+private fn answer_name(args: List[Bytes]) -> String {
+  var parts: List[String] = []
+  for a in args {
+    parts.push("{a.len()}:{a.hex()}")
+  }
+  parts.join(" ")
+}
+
+// The cache's process.
+private fn cache_keeper(box: Channel[CacheAsk], cfg: Config, size: Int, empty_memory: Memory, keys: KeyTable, first: Tracked) {
+  var memory = empty_memory
+  var tracked: Tracked? = first
+  var round = first.round
+  var fetches: Map[Int, Fetch] = {}
+  var next = 1
+  var hits = 0
+  var misses = 0
+  var retry_at = 0
+  var closed = false
+
+  while true {
+    let ask = box.receive() ?? Off
+
+    match ask {
+      Get(args, r) -> {
+        let rd = ready(cfg, size, box, closed, tracked, round, retry_at)
+        tracked = rd.tracked
+        round = rd.round
+        retry_at = rd.retry_at
+        match rd.pool {
+          err(e) -> r.send(e)
+          ok(p) -> {
+            match cacheable(args, keys) {
+              none -> r.send(Pass(p))
+              some(names) -> {
+                let a = answer_name(args)
+                match memory.answers[a] {
+                  some(v) -> {
+                    hits += 1
+                    r.send(Hit(v))
+                  }
+                  none -> {
+                    misses += 1
+                    fetches[next] = Fetch(a, names, false)
+                    r.send(Miss(next, p))
+                    next += 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      Pool(r) -> {
+        let rd = ready(cfg, size, box, closed, tracked, round, retry_at)
+        tracked = rd.tracked
+        round = rd.round
+        retry_at = rd.retry_at
+        r.send(rd.pool)
+      }
+
+      Store(token, v) -> {
+        match fetches[token] {
+          some(f) -> {
+            fetches.remove(token)
+            if not f.stale and not is_error(v) {
+              memory.put(f.answer, f.keys, v)
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Forget(token) -> fetches.remove(token)
+
+      Changed(n, changed) -> {
+        if n == round {
+          for k in changed {
+            memory.changed(k)
+            for t in fetches.keys() {
+              let f = fetches[t] ?? Fetch("", [], true)
+              if has_text(f.keys, k) {
+                fetches[t] = Fetch(f.answer, f.keys, true)
+              }
+            }
+          }
+        }
+      }
+
+      Everything(n) -> {
+        if n == round {
+          memory.clear()
+          fetches = stale_all(fetches)
+        }
+      }
+
+      Broken(n) -> {
+        if n == round and not closed {
+          memory.clear()
+          fetches = stale_all(fetches)
+          match tracked {
+            some(t) -> t.pool.close()
+            none -> {}
+          }
+          tracked = none
+        }
+      }
+
+      Stats(r) -> r.send(CacheStats(hits, misses, memory.answers.len()))
+
+      Off -> {
+        if not closed {
+          closed = true
+          memory.clear()
+          match tracked {
+            some(t) -> {
+              t.pool.close()
+              t.inval.link.shut()
+            }
+            none -> {}
+          }
+          tracked = none
+        }
+      }
+    }
+  }
+}
+
+// The cache's pool, made again after the server lost track (at most once
+// a second), and the keeper's state after.
+type Ready {
+  tracked: Tracked?
+  round: Int
+  retry_at: Int
+  pool: Conn!
+}
+
+private fn ready(cfg: Config, size: Int, box: Channel[CacheAsk], closed: Bool, tracked: Tracked?, round: Int, retry_at: Int) -> Ready {
+  if closed {
+    return Ready(tracked, round, retry_at, refused("redis: the cache is closed"))
+  }
+  match tracked {
+    some(t) -> return Ready(tracked, round, retry_at, just(t.pool))
+    none -> {}
+  }
+  if time.now_ms() < retry_at {
+    return Ready(tracked, round, retry_at, refused("redis: the cache lost its connection to the server: trying again in a moment"))
+  }
+  match track(cfg, size, box, round + 1) {
+    ok(t) -> Ready(t, t.round, retry_at, just(t.pool))
+    err(e) -> Ready(none, round, time.now_ms() + 1000, failed(e))
+  }
+}
+
+private fn just(c: Conn) -> Conn! {
+  c
+}
+
+private fn refused(message: String) -> Conn! {
+  Unavailable(message)
+}
+
+private fn failed(e: Error) -> Conn! {
+  e
+}
+
+private fn stale_all(fetches: Map[Int, Fetch]) -> Map[Int, Fetch] {
+  var out: Map[Int, Fetch] = {}
+  for t in fetches.keys() {
+    let f = fetches[t] ?? Fetch("", [], true)
+    out[t] = Fetch(f.answer, f.keys, true)
+  }
+  out
+}
+
+private fn is_error(r: Reply) -> Bool {
+  match r {
+    ServerError(_, _) -> true
+    _ -> false
+  }
+}
+
+// The cache's pool.
+private fn cache_pool(box: Channel[CacheAsk]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Pool(reply))
+  // The cache's process always answers.
+  reply.receive() ?? Unavailable("redis: the cache is closed")
 }
 
 // ================================================================ the pool
@@ -3805,6 +4338,15 @@ private fn key_index(args: List[Bytes], t: KeyTable) -> Int {
 // only the server can find isn't counted).
 private fn key_slots(args: List[Bytes], t: KeyTable) -> List[Int] {
   var out: List[Int] = []
+  for i in key_positions(args, t) {
+    out.push(hash_slot(args[i]))
+  }
+  out
+}
+
+// Where a command's keys are among its arguments.
+private fn key_positions(args: List[Bytes], t: KeyTable) -> List[Int] {
+  var out: List[Int] = []
   let name = (args[0].to_string() ?? "").lower()
 
   var from = 0
@@ -3828,7 +4370,7 @@ private fn key_slots(args: List[Bytes], t: KeyTable) -> List[Int] {
   }
   var i = from
   while i <= to and i < args.len() {
-    out.push(hash_slot(args[i]))
+    out.push(i)
     i += step
   }
   out
@@ -4177,7 +4719,7 @@ private fn host_port(addr: String, default_port: Int) -> HostPort! {
 
 // redis://user:password@host:port/db?setting=value&...
 private fn parse_url(url: String) -> Config! {
-  var cfg = Config("localhost", 6379, "", "", 0, false, "", "", "", 10000, 0, "binx", 3, [], "", "", "", false, false)
+  var cfg = Config("localhost", 6379, "", "", 0, false, "", "", "", 10000, 0, "binx", 3, [], "", "", "", false, false, 0)
   var rest = url
 
   if rest.starts_with("redis://") {

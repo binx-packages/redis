@@ -1,0 +1,202 @@
+// Client-side caching against the test server (./test.sh).
+
+import redis
+import time
+
+fn cache(max_keys: Int) -> redis.Conn {
+  match redis.cached("redis://:secret@127.0.0.1:56379/14", 2, max_keys) {
+    err(e) -> panic(e.message)
+    ok(r) -> r
+  }
+}
+
+fn plain() -> redis.Conn {
+  match redis.connect("redis://:secret@127.0.0.1:56379/14") {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn stats(r: redis.Conn) -> redis.CacheStats {
+  r.cache_stats() ?? panic("no cache")
+}
+
+// ------------------------------------------------------------ answers from memory
+
+fn test_reads_come_from_memory_until_a_key_changes() -> ! {
+  let other = plain()
+  other.set("cache:city", "Quebec")?
+  let r = cache(100)
+
+  assert_eq(r.get("cache:city")? ?? "", "Quebec")
+  assert_eq(r.get("cache:city")? ?? "", "Quebec")
+  assert_eq(stats(r).hits, 1)
+  assert_eq(stats(r).misses, 1)
+  assert_eq(stats(r).answers, 1)
+
+  // Another client changes it: the server tells the cache.
+  other.set("cache:city", "Gatineau")?
+  var now = ""
+  for i in 0..100 {
+    now = r.get("cache:city")? ?? ""
+    if now == "Gatineau" {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(now, "Gatineau")
+
+  // Writes through the cache go to the server, and so does what it read.
+  r.set("cache:city", "Laval")?
+  for i in 0..100 {
+    now = r.get("cache:city")? ?? ""
+    if now == "Laval" {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(now, "Laval")
+
+  // Not kept: answers that change by themselves, pipelines, server errors.
+  other.set_for("cache:short", "x", 100)?
+  let before = stats(r)
+  r.do(["TTL", "cache:short"])?
+  r.do(["TTL", "cache:short"])?
+  assert_eq(stats(r).hits, before.hits)
+  assert_eq(r.pipeline().add(["GET", "cache:city"]).run()?.len(), 1)
+  r.multi([["GET", "cache:city"]])?
+  other.do(["LPUSH", "cache:list", "a"])?
+  match r.do(["GET", "cache:list"]) {
+    ok(_) -> panic("GET on a list")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "WRONGTYPE")
+  }
+  match r.do(["GET", "cache:list"]) {
+    ok(_) -> panic("a server error from memory")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "WRONGTYPE")
+  }
+
+  // WATCH goes through the cache's pool.
+  r.watch(["cache:city"], fn(c: redis.Conn) -> List[List[String]]! {
+    [["SET", "cache:city", "Levis"]]
+  })?
+  assert_eq(other.get("cache:city")? ?? "", "Levis")
+
+  // Binary keys aren't kept: the server's news couldn't name them.
+  r.do_bytes(["GET".to_bytes(), Bytes.from_list([255, 254]) ?? panic("bytes")])?
+
+  other.delete(["cache:city", "cache:short", "cache:list"])?
+  other.close()
+  r.close()
+  match r.get("cache:city") {
+    ok(_) -> panic("a closed cache answered")
+    err(e) -> assert_eq(e.message, "redis: the cache is closed")
+  }
+  match r.pipeline().run() {
+    ok(_) -> {}
+    err(e) -> assert_eq(e.message, "redis: the cache is closed")
+  }
+  match plain().cache_stats() {
+    some(_) -> panic("stats without a cache")
+    none -> {}
+  }
+}
+
+fn test_the_oldest_answers_go_first() -> ! {
+  let r = cache(2)
+  for k in ["cache:a", "cache:b", "cache:c", "cache:a", "cache:d", "cache:e"] {
+    r.get(k)?
+  }
+  assert_eq(stats(r).answers, 2)
+
+  // Two answers reading one key: the older goes, the other stays.
+  r.get("cache:f")?
+  r.do(["STRLEN", "cache:f"])?
+  r.do(["STRLEN", "cache:f"])?
+  assert_eq(stats(r).hits, 1)
+  r.get("cache:g")?
+  r.do(["STRLEN", "cache:f"])?
+  assert_eq(stats(r).hits, 2)
+
+  // A read of no key isn't kept.
+  r.do(["DBSIZE"])?
+  r.do(["DBSIZE"])?
+  assert_eq(stats(r).hits, 2)
+  r.close()
+}
+
+// The connection hearing changes drops (database 15: the other tests'
+// connections, on 14, stay): everything held is dropped, and
+// the cache starts again.
+fn test_a_lost_tracking_connection() -> ! {
+  let other = redis.connect("redis://:secret@127.0.0.1:56379/15")?
+  other.set("cache:lost", "1")?
+  let r = redis.cached("redis://:secret@127.0.0.1:56379/15", 2, 100)?
+  r.get("cache:lost")?
+  r.get("cache:lost")?
+  assert_eq(stats(r).answers, 1)
+
+  for c in (other.do(["CLIENT", "LIST"])?.text() ?? "").split("\n") {
+    if c.contains("sub=1") and c.contains("db=15") {
+      let id = c.split(" ")[0].replace("id=", "")
+      other.do(["CLIENT", "KILL", "ID", id])?
+    }
+  }
+  var left = 1
+  for i in 0..100 {
+    left = stats(r).answers
+    if left == 0 {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(left, 0)
+
+  // A moment later it starts again, with new connections.
+  var got = ""
+  for i in 0..30 {
+    match r.get("cache:lost") {
+      ok(v) -> {
+        got = v ?? ""
+        break
+      }
+      err(e) -> assert(e.message.starts_with("redis: the cache lost its connection"))
+    }
+    time.sleep(100)
+  }
+  assert_eq(got, "1")
+  other.set("cache:lost", "2")?
+  for i in 0..100 {
+    got = r.get("cache:lost")? ?? ""
+    if got == "2" {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(got, "2")
+  other.delete(["cache:lost"])?
+  other.close()
+  r.close()
+}
+
+fn test_cache_failures() -> ! {
+  match redis.cached("redis://:secret@127.0.0.1:56379", 0, 10) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
+  }
+  match redis.cached("redis://:secret@127.0.0.1:56379", 1, 0) {
+    ok(_) -> panic("an empty cache")
+    err(e) -> assert_eq(e.message, "redis: a cache holds at least 1 answer, got 0")
+  }
+  match redis.cached("nope://x", 1, 1) {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.starts_with("redis: an address starts with"))
+  }
+  match redis.cached("redis://127.0.0.1:1", 1, 1) {
+    ok(_) -> panic("nothing there")
+    err(e) -> assert(e.message.starts_with("redis: can't reach 127.0.0.1:1"))
+  }
+  match redis.cached("redis://reader:reader@127.0.0.1:56379", 1, 1) {
+    ok(_) -> panic("no permission")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "NOPERM")
+  }
+}

@@ -135,6 +135,7 @@ fn test_resp3_replies() -> ! {
     one("_\r\n"),
     one("~2\r\n+a\r\n+b\r\n"),
     one("%1\r\n+k\r\n$1\r\nv\r\n"),
+    one(">2\r\n+invalidate\r\n*1\r\n+k\r\n+PONG\r\n"),
   ]])
   let r = redis.connect("redis://127.0.0.1:56401")?
   assert_eq(r.server_version(), "7.0.0")
@@ -164,6 +165,10 @@ fn test_resp3_replies() -> ! {
   assert_eq(r.do(["PING"])?.is_nil(), true)
   assert_eq(r.do(["PING"])?.strings().len(), 2)
   assert_eq(r.do(["PING"])?.string_map()["k"] ?? "", "v")
+
+  // Something the server sends unasked (here an invalidation) isn't the
+  // command's reply.
+  assert_eq(r.do(["PING"])?.text() ?? "", "PONG")
 }
 
 fn test_server_errors() -> ! {
@@ -767,4 +772,137 @@ fn test_a_redirect_to_nowhere() -> ! {
   }
 
   r.close()
+}
+
+// ------------------------------------------------------------ client-side caching
+
+// Answers for a cache's connection hearing changes (RESP2: named, its
+// version, its id, then subscribed).
+fn tracking() -> List[List[String]] {
+  [one("+OK\r\n"), one(bulk("redis_version:7.0.0")), one(":7\r\n")]
+}
+
+let SUBSCRIBED = "*3\r\n$9\r\nsubscribe\r\n$20\r\n__redis__:invalidate\r\n:1\r\n"
+let GET_TABLE = "*1\r\n*6\r\n+get\r\n:2\r\n*1\r\n+readonly\r\n:1\r\n:1\r\n:1\r\n"
+
+// `then` after `n` empty pieces, 30 ms apart: a wait inside a turn.
+fn after(xs: List[String], n: Int, then: String) -> List[String] {
+  var out = xs
+  for i in 0..n {
+    out.push("")
+  }
+  out.push(then)
+  out
+}
+
+fn with_turn(script: List[List[String]], turn: List[String]) -> List[List[String]] {
+  var out = script
+  out.push(turn)
+  out
+}
+
+/*
+  Changes heard while reads are on their way: an answer read before its
+  key changed is never kept. At about 300 ms k1 changes (while the first
+  GET waits for its answer, due at 450 ms); at about 900 ms everything
+  does (while a GET of k2 waits for its answer, due at 1200 ms).
+*/
+fn test_changes_while_reading() -> ! {
+  let l = listen(56436)
+  let changed = after([SUBSCRIBED], 9, "*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n*1\r\n$2\r\nk1\r\n")
+  let heard = after(changed, 19, "*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n$-1\r\n")
+  let slow = after([], 15, "$1\r\nx\r\n")
+  let slower = after([], 25, "$1\r\nz\r\n")
+  spawn serve(l, [
+    with_turn(tracking(), heard),
+    [hello(), one("+OK\r\n"), one(GET_TABLE), slow, one("$1\r\ny\r\n"), slower, one("$1\r\nw\r\n"), closing()],
+  ])
+
+  let r = redis.cached("redis://127.0.0.1:56436", 1, 10)?
+  assert_eq(r.get("k1")? ?? "", "x")
+  assert_eq(r.get("k1")? ?? "", "y")
+  assert_eq(r.get("k1")? ?? "", "y")
+  assert_eq(r.get("k2")? ?? "", "z")
+  let st = r.cache_stats() ?? panic("no cache")
+  assert_eq(st.misses, 3)
+  assert_eq(st.answers, 0)
+  assert_eq(r.get("k1")? ?? "", "w")
+
+  // The pool's connection drops during a read: the read fails, nothing kept.
+  match r.get("k2") {
+    ok(_) -> panic("an answer from a closed connection")
+    err(e) -> assert_eq(e.message, "redis: the server closed the connection")
+  }
+  assert_eq((r.cache_stats() ?? panic("no cache")).answers, 1)
+  r.close()
+}
+
+// The connection hearing changes drops, and the server is gone: the cache
+// says so, and waits a moment before trying again.
+fn drop_tracking(c: net.Conn) {
+  for piece in ["+OK\r\n", bulk("redis_version:7.0.0"), ":7\r\n", SUBSCRIBED] {
+    c.read_bytes()
+    c.write(piece)
+  }
+  time.sleep(200)
+  c.close()
+}
+
+fn dropping(l: net.Listener) {
+  match l.accept() {
+    none -> return
+    some(c) -> spawn drop_tracking(c)
+  }
+  match l.accept() {
+    none -> return
+    some(c) -> spawn play(c, [hello(), one("+OK\r\n"), one(GET_TABLE), one("$1\r\nx\r\n")])
+  }
+  l.close_listener()
+}
+
+fn test_a_cache_whose_server_went_away() -> ! {
+  spawn dropping(listen(56443))
+  let r = redis.cached("redis://127.0.0.1:56443", 1, 10)?
+
+  var first = ""
+  for i in 0..50 {
+    match r.get("k1") {
+      ok(_) -> {}
+      err(e) -> {
+        first = e.message
+        break
+      }
+    }
+    time.sleep(20)
+  }
+  assert(first.starts_with("redis: can't reach 127.0.0.1:56443"))
+  match r.get("k1") {
+    ok(_) -> panic("an answer without a server")
+    err(e) -> assert_eq(e.message, "redis: the cache lost its connection to the server: trying again in a moment")
+  }
+  r.close()
+}
+
+// Each step of starting a cache, refused.
+fn test_a_cache_refused() -> ! {
+  let steps = [
+  // The id of the connection hearing changes.
+    [[one("+OK\r\n"), one(bulk("redis_version:7.0.0")), one("-NOPERM no id\r\n")]],
+  // Its subscription.
+    [with_turn(tracking(), closing())],
+  // Tracking on the pool's connection.
+    [with_turn(tracking(), one(SUBSCRIBED)), [hello(), one("-ERR no tracking here\r\n")]],
+  // The command table.
+    [with_turn(tracking(), one(SUBSCRIBED)), [hello(), one("+OK\r\n"), one("-NOPERM no table\r\n")]],
+  ]
+  let want = ["redis: no id", "redis: the server closed the connection", "redis: no tracking here", "redis: no table"]
+
+  for i in 0..steps.len() {
+    let port = 56444 + i
+    spawn serve(listen(port), steps[i])
+    match redis.cached("redis://127.0.0.1:{port}", 1, 10) {
+      ok(_) -> panic("a cache started anyway")
+      err(e) -> assert_eq(e.message, want[i])
+    }
+  }
 }
