@@ -1,0 +1,752 @@
+// What a real Redis rarely or never does, but a broken server, a proxy or
+// an attacker might: each must end in a clear answer or a clear error,
+// never a crash or a hang. Pretend servers play those parts.
+
+import net
+import process
+import redis
+import time
+
+let URL = "redis://:secret@127.0.0.1:56379/0"
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// ------------------------------------------------------------ pretend servers
+
+/*
+  A pretend server: each connection it accepts plays the next script.
+  A script is a list of turns; in each turn the server reads what the
+  client sent, then writes the turn's pieces, 30 ms apart (so a reply can
+  arrive cut in two). A turn with no pieces closes the connection instead.
+  After its scripts, the server stops listening.
+*/
+fn serve(l: net.Listener, scripts: List[List[List[String]]]) {
+  for script in scripts {
+    match l.accept() {
+      none -> return
+      some(c) -> spawn play(c, script)
+    }
+  }
+  l.close_listener()
+}
+
+fn play(c: net.Conn, script: List[List[String]]) {
+  for turn in script {
+    if turn.len() == 0 {
+      c.close()
+      return
+    }
+    c.read_bytes()
+    var first = true
+    for piece in turn {
+      if not first {
+        time.sleep(30)
+      }
+      first = false
+      c.write_bytes(raw(piece))
+    }
+  }
+  // Holds the connection until the client goes.
+  c.read_bytes()
+  c.close()
+}
+
+// A piece as bytes: "~ff" stands for the byte 255, so a test can send
+// bytes that aren't text.
+fn raw(piece: String) -> Bytes {
+  if not piece.contains("~") {
+    return piece.to_bytes()
+  }
+  var out: List[Int] = []
+  let b = piece.to_bytes()
+  var i = 0
+  while i < b.len() {
+    if b.byte(i) == 126 {
+      out.push(hex(b.byte(i + 1)) * 16 + hex(b.byte(i + 2)))
+      i += 3
+    } else {
+      out.push(b.byte(i))
+      i += 1
+    }
+  }
+  Bytes.from_list(out) ?? b
+}
+
+fn hex(c: Int) -> Int {
+  if c >= 97 { c - 87 } else { c - 48 }
+}
+
+fn listen(port: Int) -> net.Listener {
+  match net.listen(port) {
+    none -> panic("port {port} is taken")
+    some(l) -> l
+  }
+}
+
+// The answer to HELLO 3: a RESP3 server, version 7.0.0.
+fn hello() -> List[String] {
+  ["%1\r\n+version\r\n+7.0.0\r\n"]
+}
+
+fn bulk(s: String) -> String {
+  "${s.to_bytes().len()}\r\n{s}\r\n"
+}
+
+fn one(s: String) -> List[String] {
+  [s]
+}
+
+fn closing() -> List[String] {
+  []
+}
+
+fn text_or_error(r: redis.Reply!) -> String {
+  match r {
+    ok(x) -> x.text() ?? "nil"
+    err(e) -> "{kind_name(e.kind)} {e.fields["code"] ?? "-"}: {e.message}"
+  }
+}
+
+// ------------------------------------------------------------ replies
+
+fn test_resp3_replies() -> ! {
+  let l = listen(56401)
+  spawn serve(l, [[
+    hello(),
+    one("#t\r\n"),
+    one("#f\r\n"),
+    one("(12345678901234567890\r\n"),
+    one(":7\r\n"),
+    one(",inf\r\n"),
+    one(",-inf\r\n"),
+    one(",+inf\r\n"),
+    one("=15\r\ntxt:Some string\r\n"),
+    one("|1\r\n+ttl\r\n:3600\r\n+OK\r\n"),
+    one("_\r\n"),
+    one("~2\r\n+a\r\n+b\r\n"),
+    one("%1\r\n+k\r\n$1\r\nv\r\n"),
+  ]])
+  let r = redis.connect("redis://127.0.0.1:56401")?
+  assert_eq(r.server_version(), "7.0.0")
+
+  let t = r.do(["PING"])?
+  assert_eq(t.bool(), true)
+  assert_eq(t.text() ?? "", "1")
+  assert_eq(t.int() ?? 0, 1)
+
+  let f = r.do(["PING"])?
+  assert_eq(f.text() ?? "", "0")
+  assert_eq(f.int() ?? 9, 0)
+  assert_eq(f.bool(), false)
+
+  assert_eq(r.do(["PING"])?.text() ?? "", "12345678901234567890")
+  assert_eq(r.do(["PING"])?.float() ?? 0.0, 7.0)
+  assert_eq(r.do(["PING"])?.float() ?? 0.0, 1.0 / 0.0)
+  assert_eq(r.do(["PING"])?.float() ?? 0.0, -1.0 / 0.0)
+  assert_eq(r.do(["PING"])?.float() ?? 0.0, 1.0 / 0.0)
+
+  // A verbatim string loses its "txt:" mark.
+  assert_eq(r.do(["PING"])?.text() ?? "", "Some string")
+
+  // Attributes are extra information before the reply: skipped.
+  assert_eq(r.do(["PING"])?.text() ?? "", "OK")
+
+  assert_eq(r.do(["PING"])?.is_nil(), true)
+  assert_eq(r.do(["PING"])?.strings().len(), 2)
+  assert_eq(r.do(["PING"])?.string_map()["k"] ?? "", "v")
+}
+
+fn test_server_errors() -> ! {
+  let codes = ["LOADING", "BUSY", "MASTERDOWN", "TRYAGAIN", "CLUSTERDOWN", "OOM", "READONLY"]
+  var script = [hello()]
+  for c in codes {
+    script.push(one("-{c} something is wrong\r\n"))
+  }
+  script.push(one("-ERR\r\n"))
+  script.push(one("!21\r\nSYNTAX invalid syntax\r\n"))
+  script.push(one("!3\r\n~ff~fe~fd\r\n"))
+  script.push(one("X what is this\r\n"))
+
+  let l = listen(56402)
+  spawn serve(l, [script])
+  let r = redis.connect("redis://127.0.0.1:56402")?
+
+  for c in codes {
+    match r.do(["PING"]) {
+      ok(_) -> panic("{c} was taken for an answer")
+      err(e) -> {
+        assert_eq(kind_name(e.kind), "Unavailable")
+        assert_eq(e.fields["code"] ?? "", c)
+        assert_eq(e.message, "redis: something is wrong")
+      }
+    }
+  }
+
+  // An error that is only a code.
+  assert_eq(text_or_error(r.do(["PING"])), "Invalid ERR: redis: ERR")
+
+  // A blob error, and one that isn't text.
+  assert_eq(text_or_error(r.do(["PING"])), "Invalid SYNTAX: redis: invalid syntax")
+  assert_eq(text_or_error(r.do(["PING"])), "Invalid ERR: redis: ERR")
+
+  // Something that isn't RESP at all.
+  let bad = text_or_error(r.do(["PING"]))
+  assert(bad.contains("isn't RESP (byte 88)"))
+}
+
+// Replies that arrive in pieces are put back together.
+fn test_replies_in_pieces() -> ! {
+  let l = listen(56403)
+  spawn serve(l, [[
+    hello(),
+    ["+PO", "NG\r\n"],
+    ["$5\r\nhel", "lo\r\n"],
+    ["*2\r\n:1\r\n", ":2\r\n"],
+    [":1\r\n:", "2\r\n"],
+    ["|1\r\n+ttl", "\r\n:1\r\n+OK\r\n"],
+    ["+O"],
+  ]])
+  let r = redis.connect("redis://127.0.0.1:56403")?
+
+  assert_eq(r.do(["PING"])?.text() ?? "", "PONG")
+  assert_eq(r.do(["PING"])?.text() ?? "", "hello")
+  assert_eq(r.do(["PING"])?.list().len(), 2)
+
+  // Two pipelined replies, the second in two pieces.
+  let both = r.pipeline().add(["PING"]).add(["PING"]).run()?
+  assert_eq(text_or_error(both[1]), "2")
+
+  // Attributes cut in two.
+  assert_eq(r.do(["PING"])?.text() ?? "", "OK")
+
+  // Half a reply, then nothing: the time limit ends the wait.
+  match r.with_timeout(300).do(["PING"]) {
+    ok(_) -> panic("half a reply was taken")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+}
+
+fn test_server_goes_away() -> ! {
+  let l = listen(56404)
+  spawn serve(l, [[hello(), one("+OK\r\n"), closing()], [closing()]])
+
+  let r = redis.connect("redis://127.0.0.1:56404")?
+  r.set("a", "1")?
+  match r.get("a") {
+    ok(_) -> panic("a closed connection answered")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Unavailable")
+      assert_eq(e.message, "redis: the server closed the connection")
+    }
+  }
+
+  // Closed while logging in.
+  match redis.connect("redis://127.0.0.1:56404") {
+    ok(_) -> panic("a closed connection logged in")
+    err(e) -> assert_eq(e.message, "redis: the server closed the connection")
+  }
+
+  // Our own connection, closed, then used.
+  let own = redis.connect(URL)?
+  own.close()
+  match own.ping() {
+    ok(_) -> panic("a closed connection was used")
+    err(e) -> assert_eq(e.message, "redis: the connection is closed")
+  }
+}
+
+// Odd answers to commands that expect a shape.
+fn test_odd_shapes() -> ! {
+  let l = listen(56405)
+  spawn serve(l, [[
+    hello(),
+    one("*2\r\n*1\r\n+1-0\r\n*2\r\n+2-0\r\n*2\r\n+k\r\n+v\r\n"),
+    one("+OK\r\n+QUEUED\r\n-ERR the server is weird\r\n"),
+    one("*2\r\n+OK\r\n+QUEUED\r\n"),
+  ]])
+  let r = redis.connect("redis://127.0.0.1:56405")?
+
+  // An entry without its fields is skipped.
+  let es = r.xrange("s", "-", "+", 0)?
+  assert_eq(es.len(), 1)
+  assert_eq(es[0].id, "2-0")
+
+  // EXEC fails on its own.
+  match r.multi([["PING"]]) {
+    ok(_) -> panic("a failed EXEC was taken")
+    err(e) -> assert_eq(e.message, "redis: the server is weird")
+  }
+}
+
+// ------------------------------------------------------------ logging in
+
+// A server older than Redis 6: no HELLO, so RESP2 and AUTH.
+fn test_old_server() -> ! {
+  let l = listen(56406)
+  let old = [
+    one("-ERR unknown command 'HELLO', with args beginning with: '3'\r\n"),
+    one("+OK\r\n"),
+    one("+OK\r\n"),
+    one(bulk("# Server\r\nredis_version:5.0.7\r\nmode:x\r\n")),
+    one("+PONG\r\n"),
+  ]
+  let noproto = [
+    one("-NOPROTO unsupported protocol version\r\n"),
+    one("-ERR unknown command 'CLIENT'\r\n"),
+    one("$9\r\nnothing\r\n\r\n"),
+  ]
+  let refused = [
+    one("-NOPROTO unsupported protocol version\r\n"),
+    one("-WRONGPASS invalid username-password pair\r\n"),
+  ]
+  let wrong_db = [hello(), one("-ERR DB index is out of range\r\n")]
+  spawn serve(l, [old, noproto, refused, wrong_db])
+
+  let r = redis.connect("redis://app:secret@127.0.0.1:56406")?
+  assert_eq(r.protocol, 2)
+  assert_eq(r.server_version(), "5.0.7")
+  assert_eq(r.ping()?, "PONG")
+
+  // No CLIENT command (an ACL refused it): still connected.
+  let n = redis.connect("redis://127.0.0.1:56406")?
+  assert_eq(n.protocol, 2)
+  assert_eq(n.server_version(), "")
+
+  match redis.connect("redis://secret@127.0.0.1:56406") {
+    ok(_) -> panic("a refused password logged in")
+    err(e) -> assert_eq(kind_name(e.kind), "Unauthorized")
+  }
+  match redis.connect("redis://127.0.0.1:56406/3") {
+    ok(_) -> panic("a missing database was selected")
+    err(e) -> assert_eq(e.message, "redis: DB index is out of range")
+  }
+}
+
+// ------------------------------------------------------------ pub/sub
+
+fn test_subscriber_odd_cases() -> ! {
+  let l = listen(56407)
+  let confirm = ">3\r\n+subscribe\r\n+news\r\n:1\r\n"
+  spawn serve(l, [
+  // A message, an empty push, one of another kind, then the server
+  // goes away for good.
+    [hello(), [confirm, ">0\r\n>3\r\n+message\r\n+news\r\n+hi\r\n>2\r\n+pong\r\n+x\r\n"], closing()],
+  // Closed before confirming.
+    [hello(), closing()],
+  ])
+
+  let sub = redis.subscribe("redis://127.0.0.1:56407", ["news"])?
+  let m = sub.receive()?
+  assert_eq(m.payload, "hi")
+
+  // It tries to connect again (nobody listens now) until it is closed.
+  time.sleep(300)
+  sub.close()
+  match sub.receive() {
+    ok(_) -> panic("a closed subscriber received")
+    err(e) -> assert_eq(e.message, "redis: the subscriber is closed")
+  }
+
+  let l2 = listen(56408)
+  spawn serve(l2, [[hello(), closing()]])
+  match redis.subscribe("redis://127.0.0.1:56408", ["news"]) {
+    ok(_) -> panic("an unconfirmed subscription")
+    err(e) -> assert_eq(e.message, "redis: the server closed the connection")
+  }
+}
+
+// ------------------------------------------------------------ the pool
+
+fn test_pool_odd_cases() -> ! {
+  // A pool of one: a waiter that ends before its turn, then the pool
+  // closed while another waits.
+  let pool = redis.pool(URL, 1)?
+  let done: Channel[String] = channel()
+  spawn hold(pool, done)
+  time.sleep(50)
+  let gone = spawn wait_turn(pool, done)
+  time.sleep(50)
+  process.stop(gone)
+  let _ = process.wait(gone)
+  spawn wait_turn(pool, done)
+  time.sleep(50)
+  pool.close()
+  let a = done.receive() ?? ""
+  let b = done.receive() ?? ""
+  assert(a == "redis: the pool is closed" or b == "redis: the pool is closed")
+
+  // A server that refuses new connections: the borrower hears why.
+  let l = listen(56409)
+  // (The held command's answer comes after 300 ms.)
+  spawn serve(l, [[hello(), ["", "", "", "", "", "", "", "", "", "", "+OK\r\n"]]])
+  let small = redis.pool("redis://127.0.0.1:56409?connect_timeout=500", 2)?
+  spawn hold(small, done)
+  time.sleep(50)
+  match small.ping() {
+    ok(_) -> panic("a refused connection answered")
+    err(e) -> assert_eq(kind_name(e.kind), "Unavailable")
+  }
+  let _ = done.receive()
+  small.close()
+
+  // READONLY (a replica after a failover): that connection is replaced.
+  let l2 = listen(56410)
+  spawn serve(l2, [[hello(), one("-READONLY You can't write against a read only replica.\r\n")], [hello(), one("+OK\r\n")]])
+  let flipped = redis.pool("redis://127.0.0.1:56410", 1)?
+  match flipped.set("k", "v") {
+    ok -> panic("a replica took a write")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "READONLY")
+  }
+  flipped.set("k", "v")?
+  flipped.close()
+}
+
+fn hold(pool: redis.Conn, done: Channel[String]) {
+  match pool.do(["BLPOP", "odd:nothing", "0.3"]) {
+    ok(_) -> done.send("held")
+    err(e) -> done.send(e.message)
+  }
+}
+
+fn wait_turn(pool: redis.Conn, done: Channel[String]) {
+  match pool.ping() {
+    ok(_) -> done.send("turn")
+    err(e) -> done.send(e.message)
+  }
+}
+
+// ------------------------------------------------------------ sentinel
+
+fn test_sentinel_odd_cases() -> ! {
+  // Each pretend sentinel fails differently; the last one works.
+  let s1 = listen(56411)
+  spawn serve(s1, [[hello(), one("-ERR no such master\r\n")]])
+  let s2 = listen(56412)
+  spawn serve(s2, [[hello(), one("*2\r\n+127.0.0.1\r\n+1\r\n")]])
+  let s3 = listen(56413)
+  spawn serve(s3, [[hello(), one("*2\r\n+127.0.0.1\r\n+56414\r\n")]])
+  let s4 = listen(56415)
+  spawn serve(s4, [[hello(), one("*2\r\n+127.0.0.1\r\n+56416\r\n")]])
+  let s5 = listen(56417)
+  spawn serve(s5, [[hello(), one("*2\r\n+127.0.0.1\r\n+56379\r\n")]])
+
+  // A "master" whose ROLE fails, and one that is a replica.
+  let m1 = listen(56414)
+  spawn serve(m1, [[hello(), one("-NOPERM no ROLE for you\r\n")]])
+  let m2 = listen(56416)
+  spawn serve(m2, [[hello(), one("*1\r\n+slave\r\n")]])
+
+  let all = ["127.0.0.1:56411", "127.0.0.1:56412", "127.0.0.1:56413", "127.0.0.1:56415", "127.0.0.1:56417"]
+  let m = redis.sentinel(all, "shop", "redis://:secret@/0")?
+  assert_eq(m.ping()?, "PONG")
+
+  // When none works, the last reason.
+  let s6 = listen(56418)
+  spawn serve(s6, [[hello(), one("*2\r\n+127.0.0.1\r\n+56419\r\n")]])
+  let m3 = listen(56419)
+  spawn serve(m3, [[hello(), one("*0\r\n")]])
+  match redis.sentinel(["127.0.0.1:56418"], "shop", "redis://") {
+    ok(_) -> panic("a master without a role")
+    err(e) -> assert(e.message.contains("isn't the master yet (a failover is under way)"))
+  }
+}
+
+// ------------------------------------------------------------ permissions
+
+fn test_permissions() -> ! {
+  let r = redis.connect("redis://reader:reader@127.0.0.1:56379")?
+  match r.rename("a", "b") {
+    ok -> panic("rename without permission")
+    err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
+  }
+  match r.eval(redis.script("return 1"), [], []) {
+    ok(_) -> panic("a script without permission")
+    err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
+  }
+  match r.xgroup_create("s", "g", "0") {
+    ok -> panic("a group without permission")
+    err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
+  }
+}
+
+// ------------------------------------------------------------ addresses
+
+fn connect_error(url: String) -> String {
+  match redis.connect(url) {
+    ok(_) -> "connected"
+    err(e) -> e.message
+  }
+}
+
+fn test_addresses() -> ! {
+  assert_eq(connect_error("http://x"), "redis: an address starts with redis:// or rediss:// (TLS), not \"http://x\"")
+  assert_eq(connect_error("redis://h/x"), "redis: the database must be a number, like /0, not \"/x\"")
+  assert_eq(connect_error("redis://h:0"), "redis: \"h:0\" has no valid port")
+  assert_eq(connect_error("redis://h:x"), "redis: \"h:x\" has no valid port")
+  assert_eq(connect_error("redis://[::1"), "redis: \"[::1\" isn't host:port")
+  assert_eq(connect_error("redis://[::1]x"), "redis: \"[::1]x\" isn't host:port")
+  assert_eq(connect_error("redis://[::1]:99999"), "redis: \"[::1]:99999\" has no valid port")
+  assert_eq(connect_error("redis://h?timeout=x"), "redis: timeout must be a number of milliseconds, not \"x\"")
+  assert_eq(connect_error("redis://h?protocol=4"), "redis: protocol must be 2 or 3, not \"4\"")
+  assert_eq(connect_error("redis://h?db=-1"), "redis: db must be a number, not \"-1\"")
+  assert_eq(connect_error("redis://h?color=blue"), "redis: unknown setting \"color\" (known: connect_timeout, timeout, client_name, protocol, db, ca_file, cert, key, sentinel_user, sentinel_password, read_from_replicas)")
+  assert_eq(connect_error("redis://h?read_from_replicas=maybe"), "redis: read_from_replicas must be yes or no, not \"maybe\"")
+  assert_eq(connect_error("rediss://h?cert=a.pem"), "redis: a client certificate needs both cert= and key=")
+  assert_eq(connect_error("redis://h?ca_file=ca.pem"), "redis: ca_file, cert and key are for TLS: use rediss://")
+  assert_eq(connect_error("redis://:%4@h"), "redis: a % in the address must be followed by two hex digits")
+  assert_eq(connect_error("redis://:%zz@h"), "redis: a % in the address must be followed by two hex digits")
+  assert_eq(connect_error("redis://:%ff%fe@h"), "redis: the address has %-escapes that aren't UTF-8 text")
+
+  // IPv6 with and without a port, upper-case escapes, empty settings, a
+  // setting with no value, connect_timeout 0 (the default).
+  assert_eq(connect_error("redis://:secret@[::1]:1?connect_timeout=0&&client_name").starts_with("redis: can't reach ::1:1"), true)
+  assert_eq(connect_error("redis://:%2A%41@[::1]?connect_timeout=300").starts_with("redis: can't reach ::1:6379"), true)
+
+  // The rest of the settings, through a real connection.
+  let full = "rediss://:secret@localhost:56380/1?client_name=a%2Db&cert=testdata/client.pem&key=testdata/client.key&ca_file=testdata/ca.pem&sentinel_user=x&sentinel_password=y"
+  let c = redis.connect(full)?
+  assert_eq(c.do(["CLIENT", "GETNAME"])?.text() ?? "", "a-b")
+}
+
+// ------------------------------------------------------------ TLS limits
+
+fn test_tls_time_limit() -> ! {
+  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file=testdata/ca.pem")?
+  match s.with_timeout(100).do(["BLPOP", "nothing", "1"]) {
+    ok(_) -> panic("no time limit over TLS")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+}
+
+// ------------------------------------------------------------ a pretend cluster
+
+/*
+  A cluster that answers oddly: a slot map with broken ranges, a slot no
+  node serves, a node nobody can reach, a key table with a broken entry,
+  redirects that are cut short, and a map that can't be read again.
+  ("k126" is in slot 58, "k78" in 195, "k0" in 8579.)
+*/
+fn test_a_pretend_cluster() -> ! {
+  let slots = "*4\r\n" +
+    "*3\r\n:0\r\n:99\r\n*2\r\n$0\r\n\r\n:56421\r\n" +
+    "*1\r\n:5\r\n" +
+    "*3\r\n:100\r\n:200\r\n*1\r\n+127.0.0.1\r\n" +
+    "*3\r\n:201\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:1\r\n"
+  // OBJECT's key is found through its subcommands (as Redis 7 lists them).
+  let commands = "*4\r\n*1\r\n+short\r\n" +
+    "*10\r\n+object\r\n:-2\r\n*0\r\n:0\r\n:0\r\n:0\r\n*0\r\n*0\r\n*0\r\n" +
+    "*1\r\n*6\r\n+object|encoding\r\n:3\r\n*0\r\n:2\r\n:2\r\n:1\r\n" +
+    "*6\r\n+get\r\n:2\r\n*1\r\n+readonly\r\n:1\r\n:1\r\n:1\r\n" +
+    "*6\r\n+xread\r\n:-4\r\n*1\r\n+movablekeys\r\n:0\r\n:0\r\n:0\r\n"
+
+  let seed = listen(56420)
+  spawn serve(seed, [[hello(), one(slots), one(commands)]])
+  let n1 = listen(56421)
+  spawn serve(n1, [[
+    hello(),
+    one("+PONG\r\n"),
+    one("$2\r\nok\r\n"),
+    one("+embstr\r\n"),
+    one(":42\r\n"),
+    one("-MOVED 58\r\n"),
+    one("*1\r\n$4\r\nk126\r\n"),
+    one("_\r\n"),
+    one("*0\r\n"),
+    one("-ERR syntax error\r\n"),
+    one("-MOVED 58 127.0.0.1:56422\r\n"),
+  ]])
+  let n2 = listen(56422)
+  spawn serve(n2, [
+  // The map read again after MOVED: refused.
+    [hello(), one("-ERR no map for you\r\n")],
+  // The pool's connection.
+    [hello(), one("$5\r\nmoved\r\n"), one("$5\r\nagain\r\n"), one("-MOVED 58 127.0.0.1:1\r\n")],
+  ])
+
+  let r = redis.cluster(["redis://127.0.0.1:56420"], 1)?
+  assert_eq(r.ping()?, "PONG")
+  assert_eq(r.get("k126")? ?? "", "ok")
+  assert_eq(r.do(["OBJECT", "ENCODING", "k126"])?.text() ?? "", "embstr")
+  assert_eq(r.fcall("double", ["k126"], ["21"])?.int() ?? 0, 42)
+
+  // A slot nobody serves, and a node nobody can reach.
+  assert_eq(text_or_error(r.do(["GET", "k78"])), "Unavailable CLUSTERDOWN: redis: no node of the cluster serves slot 195")
+  assert(text_or_error(r.do(["GET", "k0"])).starts_with("Unavailable -: redis: can't reach 127.0.0.1:1"))
+  match r.masters() {
+    ok(_) -> panic("an unreachable master was given")
+    err(e) -> assert(e.message.starts_with("redis: can't reach 127.0.0.1:1"))
+  }
+
+  // A redirect without its address stays the server's error.
+  assert_eq(text_or_error(r.do(["GET", "k126"])), "Invalid MOVED: redis: 58")
+
+  // Keys only the server can find (COMMAND GETKEYS), and none at all.
+  assert_eq(text_or_error(r.do(["XREAD", "STREAMS", "k126", "0"])), "nil")
+  assert_eq(text_or_error(r.do(["XREAD", "x"])), "Invalid ERR: redis: syntax error")
+
+  // MOVED after a while: the map is read again (refused here), and the
+  // key goes to the node named, then straight there.
+  time.sleep(600)
+  assert_eq(r.get("k126")? ?? "", "moved")
+  assert_eq(r.get("k126")? ?? "", "again")
+
+  // MOVED to a node nobody can reach.
+  time.sleep(600)
+  assert(text_or_error(r.do(["GET", "k126"])).contains("can't reach 127.0.0.1:1"))
+  r.close()
+
+  // A cluster with no slots at all, and one whose command table is refused.
+  let empty_seed = listen(56423)
+  spawn serve(empty_seed, [[hello(), one("*0\r\n"), one("*0\r\n")]])
+  let none_served = redis.cluster(["redis://127.0.0.1:56423"], 1)?
+  assert_eq(text_or_error(none_served.do(["PING"])), "Unavailable CLUSTERDOWN: redis: no node of the cluster serves any slot")
+  match none_served.subscribe(["news"]) {
+    ok(_) -> panic("a subscription on a cluster without nodes")
+    err(e) -> assert_eq(e.message, "redis: no node of the cluster serves any slot")
+  }
+
+  let refused = listen(56424)
+  spawn serve(refused, [[hello(), one("*0\r\n"), one("-NOPERM no\r\n")]])
+  match redis.cluster(["redis://127.0.0.1:56424"], 1) {
+    ok(_) -> panic("a refused command table")
+    err(e) -> assert_eq(e.message, "redis: no node of the cluster answered: redis: no")
+  }
+}
+
+// A replica that refuses READONLY: reads go to its master instead.
+fn test_a_replica_that_refuses() -> ! {
+  let slots = "*1\r\n*4\r\n:0\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:56425\r\n*2\r\n+127.0.0.1\r\n:56426\r\n"
+  let commands = "*1\r\n*6\r\n+get\r\n:2\r\n*1\r\n+readonly\r\n:1\r\n:1\r\n:1\r\n"
+
+  let master = listen(56425)
+  spawn serve(master, [[hello(), one(slots), one(commands)], [hello(), one("$6\r\nmaster\r\n")]])
+  let replica = listen(56426)
+  spawn serve(replica, [[hello(), one("-ERR not a replica\r\n")]])
+
+  let r = redis.cluster(["redis://127.0.0.1:56425?read_from_replicas=yes"], 1)?
+  assert_eq(r.get("k")? ?? "", "master")
+  r.close()
+}
+
+// ------------------------------------------------------------ pretend sharded channels
+
+fn ssub(name: String) -> String {
+  ">3\r\n+ssubscribe\r\n+{name}\r\n:1\r\n"
+}
+
+fn smsg(name: String, payload: String) -> String {
+  ">3\r\n+smessage\r\n+{name}\r\n+{payload}\r\n"
+}
+
+// Slots 0 to 99 on one port, the rest on another ("k126" is in slot 58,
+// "k0" in 8579).
+fn two_nodes(a: Int, b: Int) -> String {
+  "*2\r\n*3\r\n:0\r\n:99\r\n*2\r\n+127.0.0.1\r\n:{a}\r\n*3\r\n:100\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:{b}\r\n"
+}
+
+// One node refuses: nothing is kept, the error says why.
+fn test_a_sharded_channel_refused() -> ! {
+  let a = listen(56427)
+  spawn serve(a, [
+    [hello(), one(two_nodes(56427, 56428)), one("*0\r\n")],
+    [hello()],
+    [hello(), one(ssub("k126"))],
+  ])
+  let b = listen(56428)
+  spawn serve(b, [[hello()], [hello(), one("-NOPERM this user has no permissions to access the 'k0' channel\r\n")]])
+
+  let c = redis.cluster(["redis://127.0.0.1:56427"], 1)?
+  match c.subscribe_sharded(["k126", "k0"]) {
+    ok(_) -> panic("a refused channel")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "NOPERM")
+  }
+
+  c.close()
+  match c.subscribe_sharded(["k126"]) {
+    ok(_) -> panic("a closed cluster connection subscribed")
+    err(e) -> assert_eq(e.message, "redis: the cluster connection is closed")
+  }
+}
+
+/*
+  A channel redirected to the other node (MOVED), then that node drops
+  the connection, refuses once, and takes it again: the message still
+  arrives.
+*/
+fn test_a_sharded_channel_moves_and_comes_back() -> ! {
+  let a = listen(56429)
+  spawn serve(a, [
+    [hello(), one(two_nodes(56429, 56430)), one("*0\r\n")],
+    [hello()],
+    [hello(), one(ssub("k0")), closing()],
+    [hello(), closing()],
+    [hello(), [ssub("k0"), smsg("k0", "hi")]],
+  ])
+  let b = listen(56430)
+  spawn serve(b, [[hello()], [hello(), one("-MOVED 8579 127.0.0.1:56429\r\n")]])
+
+  let c = redis.cluster(["redis://127.0.0.1:56429"], 1)?
+  let sub = c.subscribe_sharded(["k0"])?
+  let m = sub.receive_within(5000) ?? redis.Message("", "", "")
+  assert_eq(m.channel, "k0")
+  assert_eq(m.payload, "hi")
+  sub.close()
+  time.sleep(200)
+  c.close()
+}
+
+// A plain subscriber asked for more and fewer channels while it is
+// connecting again: both are kept.
+fn test_asks_while_connecting_again() -> ! {
+  let l = listen(56432)
+  let confirm = ">3\r\n+subscribe\r\n+news\r\n:1\r\n"
+  spawn serve(l, [
+    [hello(), one(confirm), closing()],
+    [closing()],
+    [hello(), [confirm, ">3\r\n+subscribe\r\n+x\r\n:2\r\n", ">3\r\n+message\r\n+x\r\n+hi\r\n"]],
+  ])
+
+  let sub = redis.subscribe("redis://127.0.0.1:56432", ["news"])?
+  time.sleep(50)
+  sub.listen(["x", "y"])
+  sub.stop_listening(["y"])
+  let m = sub.receive_within(5000) ?? redis.Message("", "", "")
+  assert_eq(m.channel, "x")
+
+  // And once connected.
+  sub.stop_listening(["x"])
+  time.sleep(200)
+  sub.close()
+}
+
+// Two nodes sending a channel to each other: given up after a few tries.
+fn test_a_sharded_channel_that_keeps_moving() -> ! {
+  let to_a = "-MOVED 8579 127.0.0.1:56433\r\n"
+  let to_b = "-MOVED 8579 127.0.0.1:56434\r\n"
+  let a = listen(56433)
+  spawn serve(a, [
+    [hello(), one(two_nodes(56433, 56434)), one("*0\r\n")],
+    [hello()],
+    [hello(), one(to_b)],
+    [hello(), one(to_b)],
+  ])
+  let b = listen(56434)
+  spawn serve(b, [[hello()], [hello(), one(to_a)], [hello(), one(to_a)], [hello(), one(to_a)]])
+
+  let c = redis.cluster(["redis://127.0.0.1:56433"], 1)?
+  match c.subscribe_sharded(["k0"]) {
+    ok(_) -> panic("a channel that never stays put")
+    err(e) -> assert_eq(e.message, "redis: the channels kept moving between nodes: k0")
+  }
+  c.close()
+}

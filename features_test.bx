@@ -1,0 +1,636 @@
+// Pipelines, transactions, scripts, streams, pub/sub, the pool, Sentinel
+// and tracing, against the Redis that ./test.sh starts.
+
+import process
+import redis
+import time
+
+let URL = "redis://:secret@127.0.0.1:56379/0"
+
+fn conn() -> redis.Conn {
+  match redis.connect(URL) {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn text_of(r: redis.Reply!) -> String {
+  match r {
+    ok(x) -> x.text() ?? "?"
+    err(e) -> "error: {e.fields["code"] ?? kind_name(e.kind)}"
+  }
+}
+
+// ------------------------------------------------------------ pipelines
+
+fn test_pipelines() -> ! {
+  let r = conn()
+  r.delete(["visits", "word"])?
+
+  let p = r.pipeline()
+    .add(["INCR", "visits"])
+    .add(["INCR", "visits"])
+    .add(["SET", "word", "hi"])
+    .add(["INCR", "word"])
+    .add_bytes(["GET".to_bytes(), "visits".to_bytes()])
+  assert_eq(p.len(), 5)
+
+  // Each command its own result: one failing doesn't stop the others.
+  let out = p.run()?
+  assert_eq(text_of(out[0]), "1")
+  assert_eq(text_of(out[1]), "2")
+  assert_eq(text_of(out[2]), "OK")
+  assert_eq(text_of(out[3]), "error: ERR")
+  assert_eq(text_of(out[4]), "2")
+
+  // Nothing to send: nothing sent.
+  assert_eq(r.pipeline().run()?.len(), 0)
+
+  // A command that changes the connection is refused before anything is sent.
+  match r.pipeline().add(["SELECT", "1"]).run() {
+    ok(_) -> panic("SELECT ran in a pipeline")
+    err(e) -> assert(e.message.contains("SELECT changes the connection"))
+  }
+}
+
+// ------------------------------------------------------------ transactions
+
+fn test_multi() -> ! {
+  let r = conn()
+  r.delete(["m:acct", "m:word"])?
+  r.set("m:word", "hi")?
+
+  let out = r.multi([["SET", "m:acct", "100"], ["DECRBY", "m:acct", "30"], ["INCR", "m:word"]])?
+  assert_eq(out.len(), 3)
+  assert_eq(text_of(out[1]), "70")
+  // A command can fail inside: the others still ran.
+  assert_eq(text_of(out[2]), "error: ERR")
+  assert_eq(r.get("m:acct")? ?? "", "70")
+
+  // A command refused while queuing: nothing runs.
+  match r.multi([["SET", "m:acct", "0"], ["GET"]]) {
+    ok(_) -> panic("a refused transaction ran")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Conflict")
+      assert(e.message.starts_with("redis: the transaction was refused, nothing ran"))
+    }
+  }
+  assert_eq(r.get("m:acct")? ?? "", "70")
+
+  match r.multi([["MULTI"]]) {
+    ok(_) -> panic("MULTI inside MULTI")
+    err(e) -> assert(e.message.contains("MULTI changes the connection"))
+  }
+}
+
+fn test_watch() -> ! {
+  let r = conn()
+  r.set("stock", "2")?
+
+  let buy = fn(c: redis.Conn) -> List[List[String]]! {
+    let left = (c.get("stock")? ?? "0").to_int() ?? 0
+    if left < 1 {
+      return Conflict("sold out")
+    }
+    [["DECR", "stock"], ["RPUSH", "sold", "42"]]
+  }
+
+  let out = r.watch(["stock"], buy)?
+  assert_eq(text_of(out[0]), "1")
+
+  // Another client changes the key in the middle: nothing is written.
+  let other = conn()
+  let racing = fn(c: redis.Conn) -> List[List[String]]! {
+    other.set("stock", "50")?
+    [["DECR", "stock"]]
+  }
+  match r.watch(["stock"], racing) {
+    ok(_) -> panic("a changed watched key was written")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Conflict")
+      assert_eq(e.fields["watch"] ?? "", "yes")
+    }
+  }
+  assert_eq(r.get("stock")? ?? "", "50")
+
+  // The function's own failure: nothing written, the watch let go.
+  r.set("stock", "0")?
+  match r.watch(["stock"], buy) {
+    ok(_) -> panic("sold out wasn't seen")
+    err(e) -> assert_eq(e.message, "sold out")
+  }
+  assert_eq(r.ping()?, "PONG")
+
+  // Through a pool: one connection holds the watch.
+  let pool = redis.pool(URL, 2)?
+  pool.set("stock", "1")?
+
+  // The connection a pool lends to the function isn't the function's to
+  // close: closing it does nothing.
+  let closer = fn(c: redis.Conn) -> List[List[String]]! {
+    c.close()
+    assert_eq(c.ping()?, "PONG")
+    [["PING"]]
+  }
+  assert_eq(pool.watch(["stock"], closer)?.len(), 1)
+  let done = pool.watch(["stock"], buy)?
+  assert_eq(text_of(done[0]), "0")
+  match pool.watch(["stock"], buy) {
+    ok(_) -> panic("sold out wasn't seen through the pool")
+    err(e) -> assert_eq(e.message, "sold out")
+  }
+  pool.close()
+}
+
+// ------------------------------------------------------------ scripts
+
+fn test_scripts() -> ! {
+  let r = conn()
+  let s = redis.script("return redis.call('INCRBY', KEYS[1], ARGV[1])")
+  assert_eq(s.sha.len(), 40)
+
+  // The first time the server may not know it: sent in full, then by name.
+  r.do(["SCRIPT", "FLUSH"])?
+  r.delete(["sc:n"])?
+  assert_eq(r.eval(s, ["sc:n"], ["5"])?.int() ?? 0, 5)
+  assert_eq(r.eval(s, ["sc:n"], ["5"])?.int() ?? 0, 10)
+
+  // Loaded beforehand.
+  r.do(["SCRIPT", "FLUSH"])?
+  r.load(s)?
+  assert_eq(r.do(["SCRIPT", "EXISTS", s.sha])?.list()[0].int() ?? 0, 1)
+
+  // A script's own error stays an error.
+  let bad = redis.script("return redis.call('NOPE')")
+  match r.eval(bad, [], []) {
+    ok(_) -> panic("a broken script ran")
+    err(e) -> assert(e.message.starts_with("redis: "))
+  }
+
+  // Functions (Redis 7).
+  let lib = "#!lua name=shop\nredis.register_function('double', function(keys, args) return args[1] * 2 end)"
+  match r.do(["FUNCTION", "LOAD", "REPLACE", lib]) {
+    ok(_) -> assert_eq(r.fcall("double", ["k"], ["21"])?.int() ?? 0, 42)
+    // Redis 6.2 has no functions.
+    err(e) -> assert(e.message.contains("unknown command"))
+  }
+}
+
+// ------------------------------------------------------------ streams
+
+fn test_streams() -> ! {
+  for proto in ["3", "2"] {
+    let r = redis.connect("{URL}?protocol={proto}")?
+    r.delete(["orders"])?
+
+    let id1 = r.xadd("orders", "*", {"city": "Montreal", "total": "12.50"}, 0)?
+    let id2 = r.xadd("orders", "*", {"city": "Laval"}, 1000)?
+    assert(id1 != id2)
+    assert_eq(r.xlen("orders")?, 2)
+
+    let all = r.xrange("orders", "-", "+", 0)?
+    assert_eq(all.len(), 2)
+    assert_eq(all[0].fields["city"] ?? "", "Montreal")
+    assert_eq(r.xrange("orders", "-", "+", 1)?.len(), 1)
+
+    // Reading after an id, not waiting; then waiting for nothing.
+    assert_eq(r.xread("orders", "0", 10, 0)?.len(), 2)
+    assert_eq(r.xread("orders", "$", 10, 100)?.len(), 0)
+
+    // A consumer group: taken, pending, acknowledged.
+    r.xgroup_create("orders", "billing", "0")?
+    r.xgroup_create("orders", "billing", "0")?
+    let got = r.xreadgroup("orders", "billing", "worker-1", ">", 1, 0)?
+    assert_eq(got.len(), 1)
+    assert_eq(r.xreadgroup("orders", "billing", "worker-1", ">", 10, 100)?.len(), 1)
+    assert_eq(r.xreadgroup("orders", "billing", "worker-1", ">", 10, 100)?.len(), 0)
+
+    let pending = r.xpending("orders", "billing", 10)?
+    assert_eq(pending.len(), 2)
+    assert_eq(pending[0].consumer, "worker-1")
+    assert_eq(pending[0].deliveries, 1)
+
+    // Another consumer takes over what was idle.
+    let claimed = r.xautoclaim("orders", "billing", "worker-2", 0, "0-0", 10)?
+    assert_eq(claimed.entries.len(), 2)
+    assert_eq(claimed.next, "0-0")
+    assert_eq(r.xclaim("orders", "billing", "worker-3", 0, [id1])?.len(), 1)
+
+    assert_eq(r.xack("orders", "billing", [id1, id2])?, 2)
+    assert_eq(r.xpending("orders", "billing", 10)?.len(), 0)
+
+    assert_eq(r.xdel("orders", [id1])?, 1)
+    for i in 0..5 {
+      r.xadd("orders", "*", {"n": "{i}"}, 0)?
+    }
+    assert(r.xtrim("orders", 0)? >= 0)
+
+    // A group on a missing stream: NotFound.
+    match r.xreadgroup("orders", "nogroup", "w", ">", 1, 0) {
+      ok(_) -> panic("a missing group was read")
+      err(e) -> assert_eq(kind_name(e.kind), "NotFound")
+    }
+
+    // Waiting for an entry that comes.
+    let w = conn()
+    spawn later_add()
+    let fresh = w.xread("orders:wait", "$", 1, 2000)?
+    assert_eq(fresh.len(), 1)
+    let forever = w.xread("orders:wait", "0", 1, -1)?
+    assert_eq(forever.len(), 1)
+    let grouped = fn() -> ! {
+      w.xgroup_create("orders:wait", "g", "0")?
+      assert_eq(w.xreadgroup("orders:wait", "g", "c", ">", 1, -1)?.len(), 1)
+    }
+    grouped()?
+    w.delete(["orders:wait"])?
+  }
+}
+
+fn later_add() {
+  time.sleep(200)
+  let r = conn()
+  match r.xadd("orders:wait", "*", {"late": "yes"}, 0) {
+    ok(_) -> {}
+    err(e) -> panic(e.message)
+  }
+}
+
+// ------------------------------------------------------------ pub/sub
+
+// Publishes until the subscriber hears it.
+fn heard_plain(r: redis.Conn, sub: redis.Subscriber, channel: String, payload: String) -> redis.Message! {
+  for i in 0..50 {
+    r.publish(channel, payload)?
+    match sub.receive_within(200) {
+      some(m) -> {
+        if m.payload == payload {
+          return m
+        }
+      }
+      none -> {}
+    }
+  }
+  Unavailable("{channel} never heard {payload}")
+}
+
+fn test_pub_sub() -> ! {
+  let sub = redis.subscribe(URL, ["news", "orders:*"])?
+  let r = conn()
+
+  // (Other tests kill pub/sub connections: each message is published
+  // until heard.)
+  let m = heard_plain(r, sub, "news", "bonjour")?
+  assert_eq(m.channel, "news")
+  assert_eq(m.pattern, "")
+  assert_eq(m.payload, "bonjour")
+
+  let p = heard_plain(r, sub, "orders:laval", "42")?
+  assert_eq(p.channel, "orders:laval")
+  assert_eq(p.pattern, "orders:*")
+  assert_eq(p.payload, "42")
+
+  // Nothing came.
+  match sub.receive_within(100) {
+    some(_) -> panic("a message out of nowhere")
+    none -> {}
+  }
+
+  // More channels, then fewer.
+  sub.listen(["weather", "alerts:*"])
+  assert_eq(heard_plain(r, sub, "weather", "snow")?.payload, "snow")
+  sub.stop_listening(["weather", "alerts:*"])
+  var gone = false
+  for i in 0..50 {
+    if r.publish("weather", "rain")? == 0 {
+      gone = true
+      break
+    }
+    time.sleep(20)
+  }
+  assert(gone)
+
+  // The server drops the connection: the subscriber comes back by itself.
+  r.do(["CLIENT", "KILL", "TYPE", "pubsub"])?
+  assert_eq(heard_plain(r, sub, "news", "back")?.payload, "back")
+
+  sub.close()
+  match sub.receive() {
+    ok(_) -> panic("a closed subscriber received")
+    err(e) -> assert_eq(e.message, "redis: the subscriber is closed")
+  }
+
+  // A refused subscription fails at once.
+  match redis.subscribe("redis://reader:reader@127.0.0.1:56379", ["news"]) {
+    ok(_) -> panic("a subscription without permission")
+    err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
+  }
+  match redis.subscribe(URL, []) {
+    ok(_) -> panic("a subscription to nothing")
+    err(e) -> assert_eq(e.message, "redis: subscribe to at least one channel")
+  }
+}
+
+// ------------------------------------------------------------ the pool
+
+fn test_pool() -> ! {
+  let pool = redis.pool(URL, 3)?
+  pool.delete(["hits"])?
+
+  // Many processes at once, sharing three connections.
+  let done: Channel[Int] = channel()
+  for i in 0..20 {
+    spawn hit(pool, done)
+  }
+  var total = 0
+  for i in 0..20 {
+    total += done.receive() ?? 0
+  }
+  assert_eq(total, 20)
+  assert_eq(pool.get("hits")? ?? "", "20")
+  assert_eq(pool.server_version() != "", true)
+
+  // A broken connection comes back and is replaced.
+  let broken = pool.with_timeout(50)
+  match broken.do(["BLPOP", "nothing", "1"]) {
+    ok(_) -> panic("no time limit")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert_eq(pool.ping()?, "PONG")
+
+  // A process that crashes holding a connection doesn't lose it.
+  let crasher = spawn crash_holding(pool)
+  let _ = process.wait(crasher)
+  for i in 0..5 {
+    assert_eq(pool.ping()?, "PONG")
+  }
+
+  // Pipelines and transactions through the pool.
+  assert_eq(pool.pipeline().add(["PING"]).run()?.len(), 1)
+  assert_eq(pool.multi([["PING"]])?.len(), 1)
+
+  pool.close()
+  match pool.ping() {
+    ok(_) -> panic("a closed pool answered")
+    err(e) -> assert_eq(e.message, "redis: the pool is closed")
+  }
+
+  match redis.pool(URL, 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
+  }
+  match redis.pool("redis://127.0.0.1:1", 2) {
+    ok(_) -> panic("a pool to nowhere")
+    err(e) -> assert_eq(kind_name(e.kind), "Unavailable")
+  }
+}
+
+fn hit(pool: redis.Conn, done: Channel[Int]) {
+  match pool.incr("hits", 1) {
+    ok(_) -> done.send(1)
+    err(e) -> done.send(0)
+  }
+}
+
+fn crash_holding(pool: redis.Conn) {
+  let held = fn(c: redis.Conn) -> List[List[String]]! {
+    panic("crashed while holding a connection")
+  }
+  let _ = pool.watch(["x"], held)
+}
+
+// A pool that has to open new connections, and one whose new connection
+// fails.
+fn test_pool_growth() -> ! {
+  let pool = redis.pool(URL, 2)?
+  let done: Channel[Int] = channel()
+  for i in 0..4 {
+    spawn slow_call(pool, done)
+  }
+  for i in 0..4 {
+    assert_eq(done.receive() ?? 0, 1)
+  }
+
+  // A waiter that ends before its turn is skipped.
+  let w = spawn slow_call(pool, done)
+  process.stop(w)
+  assert_eq(pool.ping()?, "PONG")
+  pool.close()
+}
+
+fn slow_call(pool: redis.Conn, done: Channel[Int]) {
+  match pool.blpop(["nothing"], 100) {
+    ok(_) -> done.send(1)
+    err(e) -> done.send(0)
+  }
+}
+
+// ------------------------------------------------------------ sentinel
+
+fn test_sentinel() -> ! {
+  let m = redis.sentinel(["127.0.0.1:1", "127.0.0.1:56381"], "shop", "redis://:secret@/0")?
+  m.set("via", "sentinel")?
+  assert_eq(m.get("via")? ?? "", "sentinel")
+  m.close()
+
+  let pool = redis.sentinel_pool(["127.0.0.1:56381"], "shop", "redis://:secret@/0?timeout=2000", 2)?
+  assert_eq(pool.get("via")? ?? "", "sentinel")
+  pool.close()
+
+  // A master name the sentinels don't know.
+  match redis.sentinel(["127.0.0.1:56381"], "nope", "redis://:secret@/0") {
+    ok(_) -> panic("an unknown master was found")
+    err(e) -> assert(e.message.contains("doesn't know a master named nope"))
+  }
+  match redis.sentinel(["not a port:x"], "shop", "redis://:secret@/0") {
+    ok(_) -> panic("a bad sentinel address")
+    err(e) -> assert(e.message.contains("has no valid port"))
+  }
+  match redis.sentinel([], "shop", "redis://") {
+    ok(_) -> panic("no sentinels")
+    err(e) -> assert_eq(e.message, "redis: a sentinel connection needs at least one sentinel")
+  }
+  match redis.sentinel(["127.0.0.1:56381"], "", "redis://") {
+    ok(_) -> panic("no master name")
+    err(e) -> assert_eq(e.message, "redis: a sentinel connection needs the master's name")
+  }
+  match redis.sentinel_pool(["127.0.0.1:56381"], "shop", "redis://", 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
+  }
+  match redis.sentinel(["127.0.0.1:56381"], "shop", "nope://") {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.starts_with("redis: an address starts with"))
+  }
+
+  // A sentinel that answers the name with a replica (here: asked through
+  // a "master" that isn't one).
+  let r = conn()
+  match r.do(["ROLE"]) {
+    ok(x) -> assert_eq(x.list()[0].text() ?? "", "master")
+    err(e) -> panic(e.message)
+  }
+}
+
+// ------------------------------------------------------------ tracing
+
+fn test_tracing() -> ! {
+  let seen: Channel[String] = channel()
+
+  let start = fn(attrs: List[String]) -> String {
+    seen.send("start {attrs[5]} {attrs[1]} db={attrs[3]} {attrs[7]}:{attrs[9]}")
+    "token"
+  }
+  let end = fn(token: String, attrs: List[String]) {
+    if attrs.len() == 0 {
+      seen.send("end {token} ok")
+    } else {
+      seen.send("end {token} {attrs[1]}")
+    }
+  }
+
+  let r = conn().traced(start, end)
+  r.set("t", "1")?
+  assert_eq(seen.receive() ?? "", "start SET redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token ok")
+
+  match r.do(["INCR", "nothing", "extra"]) {
+    ok(_) -> panic("a wrong command ran")
+    err(e) -> {}
+  }
+  assert_eq(seen.receive() ?? "", "start INCR redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token ERR")
+
+  r.pipeline().add(["PING"]).add(["PING"]).run()?
+  assert_eq(seen.receive() ?? "", "start PIPELINE redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token ok")
+
+  r.multi([["PING"]])?
+  assert_eq(seen.receive() ?? "", "start MULTI redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token ok")
+
+  // A failure without a server code: its kind.
+  let late = r.with_timeout(50)
+  match late.do(["BLPOP", "nothing", "1"]) {
+    ok(_) -> panic("no time limit")
+    err(e) -> {}
+  }
+  assert_eq(seen.receive() ?? "", "start BLPOP redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token timeout")
+
+  // The timed-out connection was closed: a lost connection.
+  match late.ping() {
+    ok(_) -> panic("a timed-out connection was used again")
+    err(e) -> assert_eq(e.message, "redis: the connection is closed")
+  }
+  assert_eq(seen.receive() ?? "", "start PING redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "end token unavailable")
+}
+
+// ------------------------------------------------------------ sharded pub/sub
+
+// Publishes until the subscriber hears it (it may be connecting again:
+// other tests kill pub/sub connections).
+fn heard(r: redis.Conn, sub: redis.Subscriber, channel: String, payload: String) -> Bool! {
+  for i in 0..50 {
+    r.spublish(channel, payload)?
+    match sub.receive_within(200) {
+      some(m) -> {
+        if m.payload == payload and m.channel == channel {
+          return true
+        }
+      }
+      none -> {}
+    }
+  }
+  false
+}
+
+fn test_sharded_pub_sub() -> ! {
+  let r = conn()
+
+  // Redis 6 has no sharded channels: refused at once, with the server's words.
+  if r.server_version().starts_with("6.") {
+    match redis.subscribe_sharded(URL, ["news:\{1\}"]) {
+      ok(_) -> panic("sharded channels on Redis 6")
+      err(e) -> assert(e.message.contains("unknown command"))
+    }
+    return
+  }
+
+  let sub = redis.subscribe_sharded(URL, ["news:\{1\}", "news:\{2\}"])?
+  assert(heard(r, sub, "news:\{1\}", "bonjour")?)
+  assert(heard(r, sub, "news:\{2\}", "salut")?)
+
+  // More channels, then fewer.
+  sub.listen(["weather:\{1\}", "sky:\{1\}"])
+  assert(heard(r, sub, "weather:\{1\}", "snow")?)
+  assert(heard(r, sub, "sky:\{1\}", "blue")?)
+  sub.stop_listening(["weather:\{1\}", "never:\{9\}"])
+  var gone = false
+  for i in 0..50 {
+    if r.spublish("weather:\{1\}", "rain")? == 0 {
+      gone = true
+      break
+    }
+    time.sleep(20)
+  }
+  assert(gone)
+
+  // The server drops the connection: placed again by itself.
+  r.do(["CLIENT", "KILL", "TYPE", "pubsub"])?
+  assert(heard(r, sub, "news:\{1\}", "back")?)
+
+  sub.close()
+  time.sleep(300)
+  match sub.receive_within(1000) {
+    some(_) -> panic("a message after closing")
+    none -> {}
+  }
+  match sub.receive() {
+    ok(_) -> panic("a message after closing")
+    err(e) -> assert_eq(e.message, "redis: the subscriber is closed")
+  }
+
+  // From a connection, a pool and a plain subscription.
+  let p = redis.pool(URL, 2)?
+  let again = p.subscribe_sharded(["news:\{3\}"])?
+  assert(heard(r, again, "news:\{3\}", "pool")?)
+  again.close()
+
+  let plain = r.subscribe(["plain:news"])?
+  var got = ""
+  for i in 0..50 {
+    r.publish("plain:news", "hello")?
+    match plain.receive_within(200) {
+      some(m) -> {
+        got = m.payload
+        break
+      }
+      none -> {}
+    }
+  }
+  assert_eq(got, "hello")
+  plain.close()
+
+  match redis.subscribe_sharded(URL, []) {
+    ok(_) -> panic("no channels")
+    err(e) -> assert_eq(e.message, "redis: subscribe to at least one channel")
+  }
+  match redis.subscribe_sharded("redis://reader:reader@127.0.0.1:56379", ["news:\{1\}"]) {
+    ok(_) -> panic("a refused channel")
+    err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "redis",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

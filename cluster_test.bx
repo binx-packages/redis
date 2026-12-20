@@ -1,0 +1,419 @@
+// A Redis Cluster: three masters, started by ./test.sh on 127.0.0.1:46391,
+// 46392 and 46393 (password "secret").
+
+import redis
+import time
+
+let NODES = ["redis://:secret@127.0.0.1:46391", "redis://:secret@127.0.0.1:46392"]
+
+fn cluster() -> redis.Conn {
+  match redis.cluster(NODES, 3) {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn node(port: Int) -> redis.Conn {
+  match redis.connect("redis://:secret@127.0.0.1:{port}") {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn text_of(r: redis.Reply!) -> String {
+  match r {
+    ok(x) -> x.text() ?? "nil"
+    err(e) -> "error: {e.fields["code"] ?? kind_name(e.kind)}"
+  }
+}
+
+// The port of the master holding `key`, as the cluster says.
+fn owner(key: String) -> Int! {
+  let slot = node(46391).do(["CLUSTER", "KEYSLOT", key])?.int() ?? 0
+  for range in node(46391).do(["CLUSTER", "SLOTS"])?.list() {
+    let xs = range.list()
+    if slot >= (xs[0].int() ?? 0) and slot <= (xs[1].int() ?? 0) {
+      return xs[2].list()[1].int() ?? 0
+    }
+  }
+  NotFound("no node has slot {slot}")
+}
+
+// ------------------------------------------------------------ keys on every node
+
+fn test_keys_spread_over_the_nodes() -> ! {
+  let r = cluster()
+
+  // (Tests run at the same time: this one counts only its own keys.)
+  // Keys land on every master, each read back from its own.
+  for i in 0..60 {
+    r.set("city:{i}", "Montreal {i}")?
+  }
+  for i in 0..60 {
+    assert_eq(r.get("city:{i}")? ?? "", "Montreal {i}")
+  }
+  assert(r.dbsize()? >= 60)
+  assert_eq(r.scan("city:*")?.len(), 60)
+  assert_eq(r.masters()?.len(), 3)
+
+  var used: Map[Int, Bool] = {}
+  for i in 0..60 {
+    used[owner("city:{i}")?] = true
+  }
+  assert_eq(used.len(), 3)
+
+  // The driver's slots agree with the server's (CRC16, and {tags}).
+  for key in ["foo", "bar", "123456789", "\{user1000\}.following", "\{user1000\}.followers", "\{\}x", "a\{\}b\{c\}", "\{a", "a\}b\{"] {
+    r.set(key, "v")?
+    assert_eq(r.get(key)? ?? "", "v")
+  }
+
+  // Keys sharing a \{tag\} share a slot: a transaction across them works.
+  r.delete(["cart:\{42\}:total"])?
+  let out = r.multi([["SET", "cart:\{42\}:items", "3"], ["INCRBY", "cart:\{42\}:total", "50"]])?
+  assert_eq(text_of(out[1]), "50")
+
+  // Keys in different slots: the node refuses (CROSSSLOT).
+  match r.do(["MGET", "city:1", "city:2"]) {
+    ok(_) -> panic("keys of two slots in one command")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "CROSSSLOT")
+  }
+
+  // Commands without a key, and keys after a subcommand or a key count.
+  assert_eq(r.ping()?, "PONG")
+  assert_eq(r.publish("news", "bonjour")?, 0)
+  r.xgroup_create("stream:\{9\}", "g", "0")?
+  r.xgroup_create("stream:\{9\}", "g", "0")?
+  let sc = redis.script("return redis.call('GET', KEYS[1])")
+  r.load(sc)?
+  assert_eq(r.eval(sc, ["city:7"], [])?.text() ?? "", "Montreal 7")
+  assert_eq(r.eval(redis.script("return 1"), [], [])?.int() ?? 0, 1)
+
+  // Commands whose keys only the server can place (XREAD).
+  r.delete(["s:\{1\}"])?
+  r.xadd("s:\{1\}", "*", {"a": "1"}, 0)?
+  assert_eq(r.xread("s:\{1\}", "0", 10, 0)?.len(), 1)
+
+  // A destination key first (ZUNIONSTORE).
+  r.zadd("z:\{1\}:a", {"x": 1.0})?
+  assert_eq(r.do(["ZUNIONSTORE", "z:\{1\}:out", "1", "z:\{1\}:a"])?.int() ?? 0, 1)
+
+  for i in 0..60 {
+    r.delete(["city:{i}"])?
+  }
+  assert_eq(r.scan("city:*")?.len(), 0)
+  r.close()
+}
+
+fn test_pipelines_across_nodes() -> ! {
+  let r = cluster()
+  var p = r.pipeline()
+  for i in 0..30 {
+    p = p.add(["SET", "p:{i}", "{i}"])
+  }
+  for i in 0..30 {
+    p = p.add(["GET", "p:{i}"])
+  }
+  p = p.add(["INCR", "p:3"]).add(["HGET", "p:4", "x"])
+  let out = p.run()?
+  assert_eq(out.len(), 62)
+
+  // Replies come back in the order of the commands, whichever node ran them.
+  for i in 0..30 {
+    assert_eq(text_of(out[30 + i]), "{i}")
+  }
+  assert_eq(text_of(out[60]), "4")
+  assert_eq(text_of(out[61]), "error: WRONGTYPE")
+}
+
+fn test_watch_on_a_cluster() -> ! {
+  let r = cluster()
+  r.set("stock:\{7\}", "1")?
+  let buy = fn(c: redis.Conn) -> List[List[String]]! {
+    let left = (c.get("stock:\{7\}")? ?? "0").to_int() ?? 0
+    if left < 1 {
+      return Conflict("sold out")
+    }
+    [["DECR", "stock:\{7\}"], ["RPUSH", "orders:\{7\}", "1"]]
+  }
+  assert_eq(text_of(r.watch(["stock:\{7\}"], buy)? [0]), "0")
+  match r.watch(["stock:\{7\}"], buy) {
+    ok(_) -> panic("sold out wasn't seen")
+    err(e) -> assert_eq(e.message, "sold out")
+  }
+  assert_eq(r.multi([])?.len(), 0)
+}
+
+// ------------------------------------------------------------ slots that move
+
+/*
+  A slot moved by hand from its master to another: while it moves, the
+  old master answers ASK for keys it no longer has; once moved, MOVED. The
+  driver follows both, and then goes straight to the new master.
+*/
+fn test_a_slot_moves() -> ! {
+  let r = cluster()
+  let key = "moving:\{montreal\}"
+  r.delete([key])?
+  r.delete(["new:\{montreal\}"])?
+  r.set(key, "before")?
+  r.set("other:\{montreal\}", "still here")?
+
+  let from = owner(key)?
+  let to = if from == 46391 { 46392 } else { 46391 }
+  let a = node(from)
+  let b = node(to)
+  let slot = "{a.do(["CLUSTER", "KEYSLOT", key])?.int() ?? 0}"
+  let from_id = a.do(["CLUSTER", "MYID"])?.text() ?? ""
+  let to_id = b.do(["CLUSTER", "MYID"])?.text() ?? ""
+
+  b.do(["CLUSTER", "SETSLOT", slot, "IMPORTING", from_id])?
+  a.do(["CLUSTER", "SETSLOT", slot, "MIGRATING", to_id])?
+
+  // A key the old master doesn't have: ASK, then the new master.
+  r.set("new:\{montreal\}", "asked")?
+  assert_eq(b.do(["ASKING"])?.text() ?? "", "OK")
+
+  // The existing key moves too; reading it now needs ASK.
+  a.do(["MIGRATE", "127.0.0.1", "{to}", "", "0", "5000", "AUTH", "secret", "KEYS", key])?
+  assert_eq(r.get(key)? ?? "", "before")
+
+  // A command on two keys, one moved and one not yet: TRYAGAIN, retried a
+  // few times, then the error.
+  match r.do(["MGET", key, "other:\{montreal\}"]) {
+    ok(_) -> panic("keys on two nodes read at once")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "TRYAGAIN")
+  }
+  a.do(["MIGRATE", "127.0.0.1", "{to}", "", "0", "5000", "AUTH", "secret", "KEYS", "other:\{montreal\}"])?
+
+  // A pipeline meeting ASK on the way.
+  let both = r.pipeline().add(["GET", key]).add(["GET", "new:\{montreal\}"]).run()?
+  assert_eq(text_of(both[0]), "before")
+
+  // Moved for good: every master learns the new owner. (After a while, so
+  // the MOVED that follows reads the whole map again.)
+  time.sleep(600)
+  for port in [46391, 46392, 46393] {
+    node(port).do(["CLUSTER", "SETSLOT", slot, "NODE", to_id])?
+  }
+  assert_eq(r.get(key)? ?? "", "before")
+  assert_eq(r.get("new:\{montreal\}")? ?? "", "asked")
+  assert_eq(owner(key)?, to)
+
+  // After the map was read again, no more redirects needed.
+  time.sleep(600)
+  r.set(key, "after")?
+  assert_eq(r.get(key)? ?? "", "after")
+  r.close()
+}
+
+// ------------------------------------------------------------ failures
+
+fn test_cluster_failures() -> ! {
+  match redis.cluster(NODES, 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
+  }
+  match redis.cluster([], 2) {
+    ok(_) -> panic("no nodes")
+    err(e) -> assert_eq(e.message, "redis: a cluster connection needs at least one node")
+  }
+  match redis.cluster(["nope://x"], 2) {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.starts_with("redis: an address starts with"))
+  }
+
+  // The first node is down: the next one answers.
+  let r = redis.cluster(["redis://:secret@127.0.0.1:1", "redis://:secret@127.0.0.1:46393"], 2)?
+  assert_eq(r.ping()?, "PONG")
+
+  // A plain server isn't a cluster.
+  match redis.cluster(["redis://:secret@127.0.0.1:56379"], 2) {
+    ok(_) -> panic("a plain server taken for a cluster")
+    err(e) -> assert(e.message.contains("cluster support disabled"))
+  }
+
+  // Not allowed to read the command table.
+  match redis.cluster(["redis://reader:reader@127.0.0.1:56379"], 2) {
+    ok(_) -> panic("no permission")
+    err(e) -> assert(e.message.starts_with("redis: no node of the cluster answered"))
+  }
+
+  // Closed.
+  r.close()
+  match r.get("x") {
+    ok(_) -> panic("a closed cluster connection answered")
+    err(e) -> assert_eq(e.message, "redis: the cluster connection is closed")
+  }
+  match r.masters() {
+    ok(_) -> panic("a closed cluster connection answered")
+    err(e) -> assert_eq(e.message, "redis: the cluster connection is closed")
+  }
+}
+
+// ------------------------------------------------------------ replicas
+
+// How many commands named `name` the node at `port` has run.
+fn calls(port: Int, name: String) -> Int! {
+  let stats = node(port).info("commandstats")?
+  let line = stats["cmdstat_{name}"] ?? "calls=0,"
+  let from = (line.find("calls=") ?? 0) + 6
+  let to = line.slice(from, line.len()).find(",") ?? 0
+  line.slice(from, from + to).to_int() ?? 0
+}
+
+// The port of the replica of the master on `port`.
+fn replica_of(port: Int) -> Int! {
+  let id = node(port).do(["CLUSTER", "MYID"])?.text() ?? ""
+  for line in (node(port).do(["CLUSTER", "NODES"])?.text() ?? "").split("\n") {
+    let parts = line.split(" ")
+    if parts.len() > 3 and parts[3] == id {
+      let addr = parts[1].split("@")[0]
+      return addr.slice((addr.find(":") ?? 0) + 1, addr.len()).to_int() ?? 0
+    }
+  }
+  NotFound("no replica for {port}")
+}
+
+// Waits until the replica on `port` has `key`.
+fn synced(port: Int, key: String) -> ! {
+  let c = node(port)
+  c.do(["READONLY"])?
+  for i in 0..100 {
+    if (c.do(["EXISTS", key])?.int() ?? 0) == 1 {
+      return
+    }
+    time.sleep(20)
+  }
+  Unavailable("the replica on {port} never got {key}")
+}
+
+fn test_reads_from_replicas() -> ! {
+  let r = match redis.cluster(["redis://:secret@127.0.0.1:46391?read_from_replicas=yes"], 2) {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+  r.set("replica:\{qc\}", "Quebec")?
+  let replica = replica_of(owner("replica:\{qc\}")?)?
+  synced(replica, "replica:\{qc\}")?
+  let before = calls(replica, "get")?
+
+  // Reads go to the replica, writes to the master.
+  for i in 0..5 {
+    assert_eq(r.get("replica:\{qc\}")? ?? "", "Quebec")
+  }
+  assert_eq(calls(replica, "get")? - before, 5)
+
+  // A pipeline's reads too; a transaction always on the master.
+  let out = r.pipeline().add(["GET", "replica:\{qc\}"]).add(["INCR", "replica:\{qc\}:n"]).run()?
+  assert_eq(text_of(out[0]), "Quebec")
+  assert_eq(calls(replica, "get")? - before, 6)
+  r.multi([["GET", "replica:\{qc\}"], ["SET", "replica:\{qc\}", "Gaspe"]])?
+  assert_eq(calls(replica, "get")? - before, 6)
+
+  // A key only the server can place (XREAD): from the replica too.
+  r.delete(["replica:\{qc\}:s"])?
+  r.xadd("replica:\{qc\}:s", "*", {"a": "1"}, 0)?
+  synced(replica, "replica:\{qc\}:s")?
+  assert_eq(r.xread("replica:\{qc\}:s", "0", 10, 0)?.len(), 1)
+  assert_eq(calls(replica, "xread")? >= 1, true)
+  r.close()
+
+  // Without the setting, the replica isn't asked.
+  let plain = cluster()
+  let still = calls(replica, "get")?
+  plain.get("replica:\{qc\}")?
+  assert_eq(calls(replica, "get")?, still)
+}
+
+// ------------------------------------------------------------ pub/sub
+
+fn heard(r: redis.Conn, sub: redis.Subscriber, channel: String, payload: String) -> Bool! {
+  for i in 0..60 {
+    r.spublish(channel, payload)?
+    match sub.receive_within(200) {
+      some(m) -> {
+        if m.payload == payload and m.channel == channel {
+          return true
+        }
+      }
+      none -> {}
+    }
+  }
+  false
+}
+
+fn test_sharded_channels_on_every_node() -> ! {
+  let r = cluster()
+  let names = ["city:\{mtl\}", "city:\{qc\}", "city:\{laval\}", "city:\{gatineau\}", "city:\{sherbrooke\}"]
+  let sub = r.subscribe_sharded(names)?
+
+  // On more than one node, each heard.
+  var nodes: Map[Int, Bool] = {}
+  for n in names {
+    nodes[owner(n)?] = true
+    assert(heard(r, sub, n, "hello {n}")?)
+  }
+  assert(nodes.len() > 1)
+
+  // A slot moves: its node lets the channel go, the hub places it again.
+  let ch = "moving:\{shard\}"
+  sub.listen([ch])
+  assert(heard(r, sub, ch, "before")?)
+
+  let from = owner(ch)?
+  let to = if from == 46391 { 46392 } else { 46391 }
+  let slot = "{node(from).do(["CLUSTER", "KEYSLOT", ch])?.int() ?? 0}"
+  let to_id = node(to).do(["CLUSTER", "MYID"])?.text() ?? ""
+  let from_id = node(from).do(["CLUSTER", "MYID"])?.text() ?? ""
+  node(to).do(["CLUSTER", "SETSLOT", slot, "IMPORTING", from_id])?
+  node(from).do(["CLUSTER", "SETSLOT", slot, "MIGRATING", to_id])?
+  for port in [46391, 46392, 46393] {
+    node(port).do(["CLUSTER", "SETSLOT", slot, "NODE", to_id])?
+  }
+  assert(heard(r, sub, ch, "after")?)
+
+  // A node drops the connection: placed again.
+  node(owner("city:\{qc\}")?).do(["CLIENT", "KILL", "TYPE", "pubsub"])?
+  assert(heard(r, sub, "city:\{qc\}", "back")?)
+
+  sub.stop_listening(["city:\{mtl\}"])
+  sub.close()
+  r.close()
+}
+
+fn test_plain_channels_on_a_cluster() -> ! {
+  let r = cluster()
+  let sub = r.subscribe(["cluster:news"])?
+  var got = ""
+  for i in 0..50 {
+    r.publish("cluster:news", "bonjour")?
+    match sub.receive_within(200) {
+      some(m) -> {
+        got = m.payload
+        break
+      }
+      none -> {}
+    }
+  }
+  assert_eq(got, "bonjour")
+  sub.close()
+
+  r.close()
+  match r.subscribe(["cluster:news"]) {
+    ok(_) -> panic("a closed cluster connection subscribed")
+    err(e) -> assert_eq(e.message, "redis: the cluster connection is closed")
+  }
+}

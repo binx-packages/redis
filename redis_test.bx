@@ -1,0 +1,527 @@
+// Tests against a real Redis: run them with ./test.sh, which starts one in
+// Docker on 127.0.0.1:56379 (TLS on 56380, a sentinel on 56381).
+
+import redis
+import time
+
+let URL = "redis://:secret@127.0.0.1:56379/0"
+
+fn conn() -> redis.Conn {
+  match redis.connect(URL) {
+    err(e) -> panic(e.message)
+    ok(c) -> c
+  }
+}
+
+fn none_s(x: String?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn none_i(x: Int?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn none_f(x: Float?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn none_b(x: Bytes?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn none_p(x: redis.Popped?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn none_z(x: redis.Scored?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn kind_name(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn message_of(r: redis.Reply!) -> String {
+  match r {
+    ok(_) -> "no error"
+    err(e) -> e.message
+  }
+}
+
+// ------------------------------------------------------------ logging in
+
+fn test_logging_in() -> ! {
+  // The default user, RESP3.
+  let r = conn()
+  assert_eq(r.protocol, 3)
+  assert(r.server_version() != "")
+  assert_eq(r.ping()?, "PONG")
+  r.close()
+
+  // An ACL user whose password needs escaping, RESP2, database 2.
+  let app = redis.connect("redis://app:p%40ss%3Aw%2Frd%C3%A9@127.0.0.1:56379/2?protocol=2&client_name=montreal")?
+  assert_eq(app.protocol, 2)
+  assert(app.server_version() != "")
+  app.set("where", "db2")?
+  assert_eq(app.do(["CLIENT", "GETNAME"])?.text() ?? "", "montreal")
+  app.close()
+  assert(none_s(conn().get("where")?))
+
+  // The password alone, Redis's own form.
+  let short = redis.connect("redis://secret@127.0.0.1:56379")?
+  assert_eq(short.ping()?, "PONG")
+
+  // The database as a setting.
+  let other = redis.connect("redis://:secret@127.0.0.1:56379?db=2")?
+  assert_eq(other.get("where")? ?? "", "db2")
+  other.flushdb()?
+}
+
+fn test_login_failures() {
+  match redis.connect("redis://:wrong@127.0.0.1:56379") {
+    ok(_) -> panic("a wrong password logged in")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Unauthorized")
+      assert(e.message.contains("WRONGPASS") or e.message.contains("invalid"))
+    }
+  }
+
+  match redis.connect("redis://:wrong@127.0.0.1:56379?protocol=2") {
+    ok(_) -> panic("a wrong password logged in")
+    err(e) -> assert_eq(kind_name(e.kind), "Unauthorized")
+  }
+
+  // No password at all: the first command is refused.
+  match redis.connect("redis://127.0.0.1:56379?protocol=2") {
+    ok(_) -> panic("no password logged in")
+    err(e) -> assert_eq(kind_name(e.kind), "Unauthorized")
+  }
+
+  // A database that doesn't exist.
+  match redis.connect("redis://:secret@127.0.0.1:56379/99") {
+    ok(_) -> panic("database 99 was selected")
+    err(e) -> assert(e.message.contains("out of range"))
+  }
+
+  // Nothing listens on port 1.
+  match redis.connect("redis://127.0.0.1:1") {
+    ok(_) -> panic("port 1 answered")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Unavailable")
+      assert(e.message.starts_with("redis: can't reach 127.0.0.1:1"))
+    }
+  }
+}
+
+fn test_tls() -> ! {
+  let ca = "testdata/ca.pem"
+
+  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file={ca}")?
+  assert_eq(s.ping()?, "PONG")
+  s.close()
+
+  // An authority that didn't sign the server's certificate.
+  match redis.connect("rediss://:secret@localhost:56380?ca_file=testdata/stranger-ca.pem") {
+    ok(_) -> panic("an unknown certificate was trusted")
+    err(e) -> assert(e.message.starts_with("redis: TLS with localhost:56380 failed"))
+  }
+
+  // A plain port spoken to with TLS.
+  match redis.connect("rediss://:secret@localhost:56379?ca_file={ca}&connect_timeout=2000") {
+    ok(_) -> panic("TLS on the plain port")
+    err(e) -> assert(e.message.contains("TLS"))
+  }
+}
+
+// ------------------------------------------------------------ values
+
+fn test_strings() -> ! {
+  let r = conn()
+  r.delete(["city", "count", "f", "lock", "bin", "gone", "moved"])?
+
+  assert(none_s(r.get("city")?))
+  r.set("city", "Montréal")?
+  assert_eq(r.get("city")? ?? "", "Montréal")
+  assert_eq(r.exists("city")?, true)
+  assert_eq(r.kind("city")?, "string")
+  assert_eq(r.append("city", ", QC")?, 13)
+
+  assert_eq(r.incr("count", 5)?, 5)
+  assert_eq(r.incr("count", -2)?, 3)
+  assert_eq(r.incr_float("f", 1.5)?, 1.5)
+
+  // A lock: set only when new, for a while.
+  assert_eq(r.set_new("lock", "me", 60000)?, true)
+  assert_eq(r.set_new("lock", "you", 60000)?, false)
+  assert_eq(r.set_new("lock2", "x", 0)?, true)
+  assert(r.ttl("lock")? > 0)
+  assert_eq(r.ttl("lock2")?, -1)
+  assert_eq(r.ttl("nothing")?, -2)
+  assert_eq(r.persist("lock")?, true)
+  assert_eq(r.expire("lock", 100000)?, true)
+  assert_eq(r.expire("nothing", 1)?, false)
+
+  r.set_for("short", "x", 60000)?
+  assert(r.ttl("short")? > 0)
+  assert_eq(r.swap("short", "y")? ?? "", "x")
+
+  r.set_many({"a": "1", "b": "2"})?
+  let many = r.get_many(["a", "nope", "b"])?
+  assert_eq(many[0] ?? "", "1")
+  assert(none_s(many[1]))
+  assert_eq(many[2] ?? "", "2")
+
+  // Binary values.
+  let raw = Bytes.from_list([0, 255, 13, 10]) ?? "".to_bytes()
+  r.set_bytes("bin", raw)?
+  assert_eq((r.get_bytes("bin")? ?? "".to_bytes()).hex(), raw.hex())
+  match r.get("bin") {
+    ok(_) -> panic("binary data read as text")
+    err(e) -> assert_eq(e.message, "redis: the value of bin isn't text: use get_bytes")
+  }
+
+  r.rename("city", "moved")?
+  match r.rename("gone", "x") {
+    ok -> panic("a missing key was renamed")
+    err(e) -> assert_eq(kind_name(e.kind), "NotFound")
+  }
+
+  // A wrong type is Invalid, with the server's code.
+  r.rpush("alist", ["x"])?
+  match r.get("alist") {
+    ok(_) -> panic("a list read as a string")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Invalid")
+      assert_eq(e.fields["code"] ?? "", "WRONGTYPE")
+    }
+  }
+
+  assert_eq(r.unlink(["a", "b"])?, 2)
+  assert_eq(r.delete(["lock", "lock2", "short", "alist"])?, 4)
+  assert(r.dbsize()? > 0)
+  assert_eq(r.info("server")["redis_mode"] ?? r.info("server")["server_mode"] ?? "", "standalone")
+  assert(r.info("")?.len() > 10)
+}
+
+fn test_scan() -> ! {
+  let r = conn()
+  for i in 0..30 {
+    r.set("scan:{i}", "v")?
+  }
+  r.hset("h:scan", {"montreal": "1", "laval": "2", "quebec": "3"})?
+
+  assert_eq(r.scan("scan:*")?.len(), 30)
+  let found = r.hscan("h:scan", "*l*")?
+  assert_eq(found.len(), 2)
+  assert_eq(found["laval"] ?? "", "2")
+
+  for k in r.scan("scan:*")? {
+    r.delete([k])?
+  }
+}
+
+fn test_hashes() -> ! {
+  let r = conn()
+  r.delete(["user:1"])?
+
+  assert_eq(r.hset("user:1", {"name": "Ana", "city": "Laval"})?, 2)
+  assert_eq(r.hget("user:1", "name")? ?? "", "Ana")
+  assert(none_s(r.hget("user:1", "age")?))
+  assert_eq(r.hincr("user:1", "visits", 3)?, 3)
+  assert_eq(r.hexists("user:1", "city")?, true)
+  assert_eq(r.hlen("user:1")?, 3)
+  assert_eq(r.hgetall("user:1")? ["city"] ?? "", "Laval")
+  assert_eq(r.hdel("user:1", ["city", "nope"])?, 1)
+  assert_eq(r.hgetall("nobody")?.len(), 0)
+}
+
+fn test_lists() -> ! {
+  let r = conn()
+  r.delete(["jobs", "doing"])?
+
+  assert_eq(r.rpush("jobs", ["a", "b", "c"])?, 3)
+  assert_eq(r.lpush("jobs", ["z"])?, 4)
+  assert_eq(r.llen("jobs")?, 4)
+  let all = r.lrange("jobs", 0, -1)?
+  assert_eq(all[0], "z")
+  assert_eq(r.lpop("jobs")? ?? "", "z")
+  assert_eq(r.rpop("jobs")? ?? "", "c")
+  r.ltrim("jobs", 0, 0)?
+  assert_eq(r.lrange("jobs", 0, -1)?.len(), 1)
+  r.rpush("jobs", ["a", "x", "a"])?
+  assert_eq(r.lrem("jobs", 0, "a")?, 3)
+
+  // The reliable queue: taken into a second list.
+  assert_eq(r.lmove("jobs", "doing", false, true)? ?? "", "x")
+  assert(none_s(r.lmove("jobs", "doing", false, true)?))
+  assert_eq(r.blmove("doing", "jobs", true, false, 1000)? ?? "", "x")
+  assert(none_s(r.blmove("empty", "jobs", false, false, 100)?))
+
+  // Waiting for a value: none after the time, the value when there.
+  assert(none_p(r.blpop(["empty"], 100)?))
+  let p = r.brpop(["empty", "jobs"], 1000)? ?? redis.Popped("", "")
+  assert_eq(p.key, "jobs")
+  assert_eq(p.value, "x")
+  r.rpush("jobs", ["q"])?
+  assert_eq((r.blpop(["jobs"], 0)? ?? redis.Popped("", "")).value, "q")
+  assert(none_s(r.lpop("jobs")?))
+}
+
+fn test_sets() -> ! {
+  let r = conn()
+  r.delete(["s1", "s2"])?
+
+  assert_eq(r.sadd("s1", ["a", "b", "c"])?, 3)
+  assert_eq(r.sadd("s2", ["b", "c", "d"])?, 3)
+  assert_eq(r.sismember("s1", "a")?, true)
+  assert_eq(r.scard("s1")?, 3)
+  assert_eq(r.smembers("s1")?.len(), 3)
+  assert_eq(r.sinter(["s1", "s2"])?.len(), 2)
+  assert_eq(r.sunion(["s1", "s2"])?.len(), 4)
+  assert_eq(r.srem("s1", ["a", "z"])?, 1)
+}
+
+fn test_sorted_sets() -> ! {
+  for proto in ["3", "2"] {
+    let r = redis.connect("{URL}?protocol={proto}")?
+    r.delete(["z"])?
+
+    assert_eq(r.zadd("z", {"ana": 3.0, "bo": 1.5, "cy": 2.0})?, 3)
+    assert_eq(r.zscore("z", "ana")? ?? 0.0, 3.0)
+    assert(none_f(r.zscore("z", "nobody")?))
+    assert_eq(r.zincr("z", "bo", 2.0)?, 3.5)
+
+    let up = r.zrange("z", 0, -1)?
+    assert_eq(up[0].member, "cy")
+    assert_eq(r.zrevrange("z", 0, 0)? [0].member, "bo")
+    assert_eq(r.zrange_by_score("z", 2.5, 1.0 / 0.0)?.len(), 2)
+    assert_eq(r.zrange_by_score("z", -1.0 / 0.0, 2.0)?.len(), 1)
+    assert_eq(r.zrank("z", "ana")? ?? -1, 1)
+    assert(none_i(r.zrank("z", "nobody")?))
+    assert_eq(r.zcard("z")?, 3)
+    assert_eq(r.zcount("z", 3.0, 4.0)?, 2)
+
+    assert_eq(r.zpopmin("z", 1)? [0].member, "cy")
+    assert_eq(r.zpopmax("z", 1)? [0].member, "bo")
+    assert_eq((r.bzpopmin(["z"], 1000)? ?? redis.Scored("", 0.0)).member, "ana")
+    assert(none_z(r.bzpopmin(["z"], 100)?))
+    assert_eq(r.zrem("z", ["nobody"])?, 0)
+  }
+}
+
+// ------------------------------------------------------------ replies
+
+fn test_replies() -> ! {
+  let r = conn()
+
+  // RESP3 types from the server: a double, a map, a set, a boolean.
+  r.do(["SET", "n", "12"])?
+  assert_eq(r.do(["GET", "n"])?.int() ?? 0, 12)
+  assert_eq(r.do(["GET", "n"])?.float() ?? 0.0, 12.0)
+  assert_eq(r.do(["INCRBYFLOAT", "n", "0.5"])?.float() ?? 0.0, 12.5)
+  assert_eq(r.do(["EXISTS", "n"])?.bool(), true)
+  assert_eq(r.do(["SET", "n", "1"])?.bool(), true)
+  assert_eq((r.do(["PING"])?.bytes() ?? "".to_bytes()).hex(), "PONG".to_bytes().hex())
+  assert(none_i(r.do(["PING"])?.int()))
+  assert(none_f(r.do(["PING"])?.float()))
+  assert_eq(r.do(["GET", "nothing"])?.is_nil(), true)
+  assert_eq(r.do(["GET", "nothing"])?.bool(), false)
+  assert(none_s(r.do(["GET", "nothing"])?.text()))
+  assert(none_i(r.do(["GET", "nothing"])?.int()))
+  assert(none_f(r.do(["GET", "nothing"])?.float()))
+  assert(none_b(r.do(["GET", "nothing"])?.bytes()))
+  assert_eq(r.do(["GET", "nothing"])?.list().len(), 0)
+
+  // A double reply (ZSCORE on RESP3) as text and as an Int.
+  r.do(["ZADD", "zz", "2.5", "a"])?
+  let score = r.do(["ZSCORE", "zz", "a"])?
+  assert_eq(score.text() ?? "", "2.5")
+  assert(none_i(score.int()))
+
+  // An integer as text, a Bool reply.
+  assert_eq(r.do(["EXISTS", "zz"])?.text() ?? "", "1")
+  r.do(["SADD", "st", "x"])?
+  assert_eq(r.do(["SMEMBERS", "st"])?.strings()[0], "x")
+
+  // A command the server doesn't know: Invalid, its code kept.
+  match r.do(["NOSUCHCOMMAND"]) {
+    ok(_) -> panic("an unknown command ran")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Invalid")
+      assert_eq(e.fields["code"] ?? "", "ERR")
+    }
+  }
+
+  // Binary arguments.
+  let raw = Bytes.from_list([1, 2, 3]) ?? "".to_bytes()
+  r.do_bytes(["SET".to_bytes(), "raw".to_bytes(), raw])?
+  assert_eq((r.do(["GET", "raw"])?.bytes() ?? "".to_bytes()).hex(), raw.hex())
+}
+
+fn test_refused_commands() {
+  let r = conn()
+  for cmd in ["SELECT", "multi", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "MONITOR", "HELLO", "RESET", "QUIT"] {
+    match r.do([cmd, "1"]) {
+      ok(_) -> panic("{cmd} ran")
+      err(e) -> {
+        assert_eq(kind_name(e.kind), "Invalid")
+        assert(e.message.contains("changes the connection itself"))
+      }
+    }
+  }
+  assert_eq(message_of(r.do([])), "redis: a command needs at least its name")
+}
+
+// ------------------------------------------------------------ time limits
+
+fn push_later(key: String, ms: Int) {
+  time.sleep(ms)
+  match conn().rpush(key, ["here"]) {
+    ok(_) -> {}
+    err(e) -> panic(e.message)
+  }
+}
+
+fn test_time_limits() -> ! {
+  // BLPOP waits longer than the time limit: blocking commands get theirs.
+  let quick = redis.connect("redis://:secret@127.0.0.1:56379/0?timeout=200")?
+  assert(none_p(quick.blpop(["nothing"], 500)?))
+
+  // Waiting for ever isn't cut short by the time limit.
+  quick.delete(["later"])?
+  spawn push_later("later", 600)
+  assert_eq((quick.blpop(["later"], 0)? ?? redis.Popped("", "")).value, "here")
+
+  // A connection that ran out of time is closed: the late answer is never
+  // taken for the next command's.
+  let late = conn().with_timeout(100)
+  match late.do(["BLPOP", "nothing", "0.5"]) {
+    ok(_) -> panic("no time limit")
+    err(e) -> assert_eq(e.fields["broken"] ?? "", "yes")
+  }
+  match late.ping() {
+    ok(_) -> panic("a timed-out connection was used again")
+    err(e) -> assert_eq(e.message, "redis: the connection is closed")
+  }
+  late.close()
+
+  // A command still running past the limit (BLPOP through `do`, which
+  // doesn't know it blocks): Unavailable, and the connection is done.
+  let slow = conn().with_timeout(100)
+  match slow.do(["BLPOP", "nothing", "1"]) {
+    ok(_) -> panic("an answer came before the time limit")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Unavailable")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+    }
+  }
+  assert_eq(conn().with_timeout(0).ping()?, "PONG")
+}
+
+// ------------------------------------------------------------ places, counts and bits
+
+fn test_places() -> ! {
+  let r = conn()
+  r.delete(["places:mtl"])?
+
+  let added = r.geoadd("places:mtl", {
+    "Old Port": redis.Place(-73.5536, 45.5075),
+    "Mount Royal": redis.Place(-73.5878, 45.5048),
+    "Olympic Stadium": redis.Place(-73.5516, 45.5580),
+  })?
+  assert_eq(added, 3)
+
+  // Stored to within a few centimetres.
+  let p = r.geopos("places:mtl", "Old Port")? ?? redis.Place(0.0, 0.0)
+  assert(p.lon > -73.5537 and p.lon < -73.5535)
+  assert(p.lat > 45.5074 and p.lat < 45.5076)
+  match r.geopos("places:mtl", "Quebec City")? {
+    some(_) -> panic("a place that isn't there")
+    none -> {}
+  }
+  match r.geopos("places:none", "Old Port")? {
+    some(_) -> panic("a place in a set that isn't there")
+    none -> {}
+  }
+
+  // About 2.7 km from the Old Port to Mount Royal.
+  let d = r.geodist("places:mtl", "Old Port", "Mount Royal")? ?? 0.0
+  assert(d > 2600.0 and d < 2800.0)
+  match r.geodist("places:mtl", "Old Port", "Quebec City")? {
+    some(_) -> panic("a distance to a place that isn't there")
+    none -> {}
+  }
+
+  // Within 3 km of downtown, nearest first.
+  let near = r.geosearch("places:mtl", redis.Place(-73.5673, 45.5017), 3000.0)?
+  assert_eq(near.len(), 2)
+  assert_eq(near[0].name, "Old Port")
+  assert(near[0].metres < near[1].metres)
+
+  let from = r.geosearch_from("places:mtl", "Olympic Stadium", 1000.0)?
+  assert_eq(from.len(), 1)
+  assert_eq(from[0].name, "Olympic Stadium")
+  assert_eq(from[0].metres, 0.0)
+}
+
+fn test_counting_and_bits() -> ! {
+  let r = conn()
+  r.delete(["seen:mon", "seen:tue", "seen:week", "active", "flags:a", "flags:b", "flags:and"])?
+
+  // About how many different visitors: exact at this size.
+  assert(r.pfadd("seen:mon", ["ana", "li", "omar"])?)
+  assert(not r.pfadd("seen:mon", ["ana"])?)
+  r.pfadd("seen:tue", ["li", "zoe"])?
+  assert_eq(r.pfcount(["seen:mon"])?, 3)
+  assert_eq(r.pfcount(["seen:mon", "seen:tue"])?, 4)
+  r.pfmerge("seen:week", ["seen:mon", "seen:tue"])?
+  assert_eq(r.pfcount(["seen:week"])?, 4)
+
+  // One bit per user id.
+  assert(not r.setbit("active", 7, true)?)
+  assert(r.setbit("active", 7, true)?)
+  r.setbit("active", 100, true)?
+  assert(r.getbit("active", 7)?)
+  assert(not r.getbit("active", 8)?)
+  assert(not r.getbit("active", 100000)?)
+  assert_eq(r.bitcount("active")?, 2)
+  assert_eq(r.bitpos("active", true)? ?? -1, 7)
+  assert_eq(r.bitpos("active", false)? ?? -1, 0)
+  match r.bitpos("nobody", true)? {
+    some(_) -> panic("a bit in a key that isn't there")
+    none -> {}
+  }
+
+  r.setbit("flags:a", 1, true)?
+  r.setbit("flags:a", 2, true)?
+  r.setbit("flags:b", 2, true)?
+  assert_eq(r.bitop("AND", "flags:and", ["flags:a", "flags:b"])?, 1)
+  assert_eq(r.bitcount("flags:and")?, 1)
+  assert(r.getbit("flags:and", 2)?)
+}

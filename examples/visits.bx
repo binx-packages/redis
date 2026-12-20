@@ -1,0 +1,65 @@
+// A visit counter for a Montreal tourism site: counts, a top-5 of the
+// most visited places, a rate limit per visitor, and live news to every
+// subscriber. Run it with REDIS_URL set (./test.sh does).
+
+import env
+import redis
+
+let PLACES = ["Old Port", "Mount Royal", "Jean-Talon Market", "Botanical Garden", "Notre-Dame Basilica", "Biodome"]
+
+// At most `limit` visits per visitor per minute, counted on the server in
+// one step (a script), so two requests at once can't both slip through.
+let RATE = """
+  local n = redis.call('INCR', KEYS[1])
+  if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+  return n
+"""
+
+fn main() -> ! {
+  let url = env.get("REDIS_URL") ?? "redis://localhost:6379"
+
+  // One pool for the whole program, shared by every process.
+  let r = redis.pool(url, 4)?
+  r.delete(["visits:total", "visits:top", "rate:ana", "rate:li"])?
+
+  // Live news: a subscriber hears what is published.
+  let news = redis.subscribe(url, ["news:montreal"])?
+
+  // A few visits, each counted in one round trip.
+  let visits = [0, 1, 1, 2, 1, 3, 0, 1, 4, 5, 1, 2]
+  for p in visits {
+    r.pipeline()
+      .add(["INCR", "visits:total"])
+      .add(["ZINCRBY", "visits:top", "1", PLACES[p]])
+      .run()?
+  }
+  print("visits: {r.get("visits:total")? ?? "0"}")
+
+  // The top 5.
+  var rank = 1
+  for s in r.zrevrange("visits:top", 0, 4)? {
+    print("  {rank}. {s.member} ({s.score})")
+    rank += 1
+  }
+
+  // The rate limit: the fourth visit in a minute is refused.
+  for i in 0..4 {
+    let n = r.eval(redis.script(RATE), ["rate:ana"], ["60000"])?.int() ?? 0
+    print("ana, visit {i + 1}: {if n <= 3 { "welcome" } else { "slow down" }}")
+  }
+
+  // News to every subscriber.
+  r.publish("news:montreal", "The Biodome reopens on Monday")?
+  match news.receive_within(2000) {
+    some(m) -> print("news: {m.payload}")
+    none -> print("no news")
+  }
+  news.close()
+
+  // A value that expires on its own.
+  r.set_for("offer:today", "Free entry before 10 am", 60000)?
+  print("offer: {r.get("offer:today")? ?? "none"}, for another {r.ttl("offer:today")? / 1000} s or so")
+
+  r.close()
+  print("done")
+}

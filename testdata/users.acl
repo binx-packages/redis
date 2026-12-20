@@ -1,0 +1,3 @@
+user default on >secret ~* &* +@all
+user app on >p@ss:w/rdé ~* &* +@all
+user reader on >reader ~* &* -@all +get +ping +hello +auth +client

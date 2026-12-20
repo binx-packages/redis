@@ -1,0 +1,4126 @@
+/*
+  redis: a Redis (and Valkey) client, written in BinX.
+
+    import redis
+
+    fn main() -> ! {
+      let r = redis.connect("redis://localhost:6379/0")
+
+      r.set("city", "Montreal")
+      print(r.get("city") ?? "none")      // Montreal
+
+      r.close()
+    }
+
+  Every value travels as its own bulk string, never pasted into a command,
+  so a value can't change what a command does. TLS certificates are always
+  checked (rediss://). A connection serves one process at a time;
+  `redis.pool` gives a connection that many processes share, borrowing a
+  real one for each call. `redis.sentinel` follows the master through a
+  failover.
+
+  The file reads top to bottom:
+
+    replies          what the server answers, as BinX values
+    types            a connection, its settings, a pipeline
+    connecting       addresses, TLS, logging in (HELLO, AUTH, SELECT)
+    commands         do(...), and the common commands by name
+    pipelines        many commands in one round trip
+    transactions     MULTI/EXEC, and WATCH for optimistic locking
+    scripts          Lua scripts by their SHA-1, loaded when missing
+    streams          XADD, XREAD, consumer groups
+    pub/sub          a subscriber on a connection of its own
+    the pool         one process lending connections to many
+    sentinel         finding the master, again after a failover
+    tracing          what observe (or any tracer) hears
+    the wire         RESP2 and RESP3, byte by byte
+    addresses        redis://user:password@host:port/db?...
+    sha-1            for script names
+*/
+
+import net
+import process
+import time
+import tls
+
+// ================================================================ replies
+
+// What the server answers. RESP3 (Redis 6 and newer) has every case; RESP2
+// has Nil, Status, Bulk, Integer, Items and ServerError.
+enum Reply {
+  Nil
+  Status(text: String)                   // +OK, +PONG
+  Bulk(data: Bytes)                      // a value: any bytes
+  Integer(n: Int)
+  Double(x: Float)
+  Boolean(b: Bool)
+  Big(digits: String)                    // a number too large for an Int
+  Items(items: List[Reply])              // an array
+  Pairs(items: List[Reply])              // a map: key, value, key, value
+  Members(items: List[Reply])            // a set
+  Pushed(items: List[Reply])             // sent without being asked (pub/sub)
+  ServerError(code: String, message: String)
+
+  // True for a missing value (a key that doesn't exist).
+  fn is_nil(self) -> Bool {
+    match self {
+      Nil -> true
+      _ -> false
+    }
+  }
+
+  // The reply as text: a value that is valid UTF-8, a status, a number.
+  // none for a missing value, binary data, a list or an error.
+  fn text(self) -> String? {
+    match self {
+      Status(t) -> t
+      Bulk(d) -> d.to_string()
+      Integer(n) -> "{n}"
+      Double(x) -> "{x}"
+      Boolean(b) -> if b { "1" } else { "0" }
+      Big(d) -> d
+      _ -> none
+    }
+  }
+
+  // The reply's bytes: a value or a status as it came.
+  fn bytes(self) -> Bytes? {
+    match self {
+      Bulk(d) -> d
+      Status(t) -> t.to_bytes()
+      _ -> none
+    }
+  }
+
+  // The reply as a whole number: an integer, or a value that reads as one.
+  fn int(self) -> Int? {
+    match self {
+      Integer(n) -> n
+      Boolean(b) -> if b { 1 } else { 0 }
+      Bulk(d) -> (d.to_string() ?? "").to_int()
+      Status(t) -> t.to_int()
+      _ -> none
+    }
+  }
+
+  // The reply as a Float: a double, or a value that reads as one
+  // ("inf" and "-inf" included, as sorted-set scores can be).
+  fn float(self) -> Float? {
+    match self {
+      Double(x) -> x
+      Integer(n) -> n.to_float()
+      Bulk(d) -> float_of(d.to_string() ?? "")
+      Status(t) -> float_of(t)
+      _ -> none
+    }
+  }
+
+  // The reply as a Bool: 1 or 0, true or false, OK.
+  fn bool(self) -> Bool {
+    match self {
+      Boolean(b) -> b
+      Integer(n) -> n != 0
+      Status(t) -> t == "OK"
+      _ -> false
+    }
+  }
+
+  // The items of an array, a set, a map (keys and values in turn) or a
+  // pushed message; [] for anything else.
+  fn list(self) -> List[Reply] {
+    match self {
+      Items(xs) -> xs
+      Pairs(xs) -> xs
+      Members(xs) -> xs
+      Pushed(xs) -> xs
+      _ -> []
+    }
+  }
+
+  // The items as text, each one's text or "" (a missing one too).
+  fn strings(self) -> List[String] {
+    var out: List[String] = []
+    for x in self.list() {
+      out.push(x.text() ?? "")
+    }
+    out
+  }
+
+  // A map (RESP3), or a flat array of key, value, key, value (RESP2, as
+  // HGETALL and CONFIG GET answer), as a Map. Keys that aren't text are
+  // left out.
+  fn map(self) -> Map[String, Reply] {
+    var out: Map[String, Reply] = {}
+    let xs = self.list()
+    var i = 0
+
+    while i + 1 < xs.len() {
+      match xs[i].text() {
+        some(k) -> out[k] = xs[i + 1]
+        none -> {}
+      }
+      i += 2
+    }
+    out
+  }
+
+  // The map with every value as text ("" when it isn't).
+  fn string_map(self) -> Map[String, String] {
+    var out: Map[String, String] = {}
+    let m = self.map()
+    for k in m.keys() {
+      let v = m[k] ?? Nil
+      out[k] = v.text() ?? ""
+    }
+    out
+  }
+}
+
+// A number as Redis writes it: "1.5", "inf", "-inf", "+inf".
+private fn float_of(t: String) -> Float? {
+  if t == "inf" or t == "+inf" {
+    return 1.0 / 0.0
+  }
+  if t == "-inf" {
+    return -1.0 / 0.0
+  }
+  t.to_float()
+}
+
+// A server error as a BinX failure, its code kept in the fields:
+//   WRONGTYPE, a bad argument     Invalid
+//   NOAUTH, WRONGPASS             Unauthorized
+//   NOPERM                        Forbidden
+//   NOSCRIPT, NOGROUP             NotFound
+//   BUSYGROUP, EXECABORT          Conflict
+//   LOADING, BUSY, MASTERDOWN,
+//   READONLY, TRYAGAIN, CLUSTERDOWN, OOM   Unavailable
+private fn failure_of(code: String, message: String) -> Reply! {
+  let text = "redis: {message}"
+  let fields = {"code": code}
+
+  match code {
+    "NOAUTH" -> Unauthorized(text, fields)
+    "WRONGPASS" -> Unauthorized(text, fields)
+    "NOPERM" -> Forbidden(text, fields)
+    "NOSCRIPT" -> NotFound(text, fields)
+    "NOGROUP" -> NotFound(text, fields)
+    "BUSYGROUP" -> Conflict(text, fields)
+    "EXECABORT" -> Conflict(text, fields)
+    "LOADING" -> Unavailable(text, fields)
+    "BUSY" -> Unavailable(text, fields)
+    "MASTERDOWN" -> Unavailable(text, fields)
+    "TRYAGAIN" -> Unavailable(text, fields)
+    "CLUSTERDOWN" -> Unavailable(text, fields)
+    "OOM" -> Unavailable(text, fields)
+    // A replica after a failover: this connection can't write any more.
+    "READONLY" -> Unavailable(text, {"code": code, "broken": "yes"})
+    _ -> Invalid(text, fields)
+  }
+}
+
+// ================================================================ types
+
+// An open connection to a Redis server.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // The server's version ("7.4.1"), and the protocol spoken (2 or 3).
+  version: String
+  protocol: Int
+
+  // Lent by a pool: its number there. -1 for a connection of its own.
+  lent: Int
+
+  // Who hears about each command (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The server's version, as it says it: "7.4.1".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it the call fails with
+  // Unavailable, and the connection can't be used again (a late answer
+  // would be taken for the next one's).
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection. Closing a pool closes every connection it
+  // holds. The connection `watch` hands to its function belongs to the
+  // pool: closing it does nothing, and it goes back when `watch` ends.
+  fn close(self) {
+    if self.lent >= 0 {
+      return
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(Shut)
+      Clustered(box) -> box.send(Leave)
+      _ -> self.link.shut()
+    }
+  }
+
+  // ---------------------------------------------------------------- do
+
+  // Runs any command, each argument apart: r.do(["HSET", "user:1", "city",
+  // "Montreal"]). A server error is a failure (see failure_of).
+  //
+  // Commands that change the connection itself are refused here, because
+  // a pooled connection is shared: SELECT (the database is in the
+  // address), MULTI, EXEC, DISCARD, WATCH and UNWATCH (use `multi` and
+  // `watch`), SUBSCRIBE and its kind (use `redis.subscribe`), MONITOR,
+  // HELLO, RESET and QUIT.
+  fn do(self, args: List[String]) -> Reply! {
+    var raw: List[Bytes] = []
+    for a in args {
+      raw.push(a.to_bytes())
+    }
+    self.do_bytes(raw)
+  }
+
+  // `do` with arguments as Bytes, for binary values.
+  fn do_bytes(self, args: List[Bytes]) -> Reply! {
+    refuse(args)?
+    self.call(args, 0)
+  }
+
+  // One command, waiting `extra` ms more than the usual time limit (for
+  // commands that block on the server, like BLPOP).
+  private fn call(self, args: List[Bytes], extra: Int) -> Reply! {
+    let replies = self.round(args.len() > 0, [args], extra)?
+    let r = replies[0]
+
+    match r {
+      ServerError(code, message) -> failure_of(code, message)
+      _ -> r
+    }
+  }
+
+  // Sends commands and reads one reply for each, on a pooled connection
+  // through a borrowed one. Server errors stay replies (ServerError). Used
+  // by `Pipeline.run`; `do` and `pipeline` are the ways to call it.
+  fn round(self, traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.lend_from(box)?
+        let out = c.round(traced, cmds, extra) catch e {
+          box.send(Give(c.lent, not broken(e)))
+          return e
+        }
+        box.send(Give(c.lent, healthy_after(out)))
+        return out
+      }
+      Clustered(box) -> return self.cluster_round(box, traced, cmds, extra)
+      _ -> {}
+    }
+
+    let t = if traced { self.trace_start(cmds) } else { "" }
+
+    var data = empty()
+    for cmd in cmds {
+      data = data + encode(cmd)
+    }
+
+    let out = self.exchange(data, cmds.len(), extra) catch e {
+      if traced {
+        self.trace_end(t, e)
+      }
+      return e
+    }
+
+    if traced {
+      var failed: Error? = none
+      for r in out {
+        match r {
+          ServerError(code, message) -> {
+            match failure_of(code, message) {
+              err(e) -> failed = e
+              ok(_) -> {}
+            }
+          }
+          _ -> {}
+        }
+      }
+      self.trace_end(t, failed)
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- cluster
+
+  // Every master this connection reaches: in a cluster, each node holding
+  // slots (as a connection to it); otherwise just this one.
+  fn masters(self) -> List[Conn]! {
+    match self.link {
+      Clustered(box) -> {
+        var out: List[Conn] = []
+        for n in masters_of(box)? {
+          out.push(self.as_node(n))
+        }
+        out
+      }
+      _ -> [self]
+    }
+  }
+
+  // A node's connection with this one's time limit and tracer.
+  private fn as_node(self, node: Conn) -> Conn {
+    var n = node
+    n.cfg.timeout = self.cfg.timeout
+    n.tracer = self.tracer
+    n
+  }
+
+  private fn node_for(self, box: Channel[Steer], args: List[Bytes]) -> Conn! {
+    self.as_node(routed(box, args, false)?.node)
+  }
+
+  // The master for a command, even when reads may go to replicas
+  // (transactions, WATCH).
+  private fn master_for(self, box: Channel[Steer], args: List[Bytes]) -> Conn! {
+    self.as_node(routed(box, args, true)?.node)
+  }
+
+  /*
+    Commands on a cluster: each to its master, a node's commands sent
+    together, the replies put back in order. A MOVED reply moves the slot
+    in the map and the command goes to the node named; an ASK reply sends
+    it there once, after ASKING; TRYAGAIN (a slot being moved) waits a
+    little and tries again. Up to 5 times each.
+  */
+  private fn cluster_round(self, box: Channel[Steer], traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    // Who gets what.
+    var order: List[String] = []
+    var groups: Map[String, List[Int]] = {}
+    var nodes: Map[String, Conn] = {}
+    for i in 0..cmds.len() {
+      let node = self.node_for(box, cmds[i])?
+      let key = "{node.cfg.host}:{node.cfg.port}"
+      if not groups.has(key) {
+        order.push(key)
+        nodes[key] = node
+      }
+      var g = groups[key] ?? []
+      g.push(i)
+      groups[key] = g
+    }
+
+    var replies: List[Reply] = []
+    for i in 0..cmds.len() {
+      replies.push(Nil)
+    }
+    for key in order {
+      let g = groups[key] ?? []
+      var part: List[List[Bytes]] = []
+      for i in g {
+        part.push(cmds[i])
+      }
+      let node = nodes[key] ?? self
+      let got = node.round(traced, part, extra)?
+      for j in 0..g.len() {
+        replies[g[j]] = got[j]
+      }
+    }
+
+    // Redirects and retries, one command at a time.
+    for i in 0..cmds.len() {
+      var tries = 0
+      while tries < 5 {
+        let r = replies[i]
+        match redirect_of(r) {
+          some(rd) -> {
+            if not rd.ask {
+              box.send(Moved(rd.slot, rd.addr))
+            }
+            let node = self.as_node(steer_ask(box, At(rd.addr, channel()))?.node)
+            if rd.ask {
+              let got = node.round(traced, [["ASKING".to_bytes()], cmds[i]], extra)?
+              replies[i] = got[1]
+            } else {
+              replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+            }
+          }
+          none -> {
+            if not is_tryagain(r) {
+              break
+            }
+            time.sleep(50 * (tries + 1))
+            let node = self.node_for(box, cmds[i])?
+            replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+          }
+        }
+        tries += 1
+      }
+    }
+    replies
+  }
+
+  // A connection from the pool, with this one's time limit and tracer
+  // (set on the pool with with_timeout and traced).
+  private fn lend_from(self, box: Channel[Ask]) -> Conn! {
+    var c = borrow(box)?
+    c.cfg.timeout = self.cfg.timeout
+    c.tracer = self.tracer
+    c
+  }
+
+  // Sends `data` and reads `n` replies. A failure that leaves the
+  // connection unusable (no answer in time, half a reply, the server gone)
+  // closes it: an answer still on its way must never be taken for the next
+  // command's.
+  private fn exchange(self, data: Bytes, n: Int, extra: Int) -> List[Reply]! {
+    // `extra` -1: a command that may wait for ever (BLPOP with 0).
+    let limit = if self.cfg.timeout > 0 and extra >= 0 { self.cfg.timeout + extra } else { 0 }
+    let deadline = if limit > 0 { time.now_ms() + limit } else { 0 }
+
+    self.link.send(data) catch e {
+      self.link.shut()
+      return e
+    }
+    let got = self.link.read(empty(), n, deadline) catch e {
+      if broken(e) {
+        self.link.shut()
+      }
+      return e
+    }
+    got.replies
+  }
+
+  // ---------------------------------------------------------------- keys and values
+
+  // The value of `key` as text: none when it doesn't exist.
+  fn get(self, key: String) -> String?! {
+    let r = self.do(["GET", key])?
+    if r.is_nil() {
+      return none
+    }
+    match r.text() {
+      some(t) -> return t
+      none -> return Invalid("redis: the value of {key} isn't text: use get_bytes")
+    }
+  }
+
+  // The value of `key` as Bytes: none when it doesn't exist.
+  fn get_bytes(self, key: String) -> Bytes?! {
+    self.do(["GET", key])?.bytes()
+  }
+
+  // Sets `key` to `value`, with no time limit.
+  fn set(self, key: String, value: String) -> ! {
+    self.do(["SET", key, value])?
+  }
+
+  // Sets `key` to binary `value`.
+  fn set_bytes(self, key: String, value: Bytes) -> ! {
+    self.do_bytes(["SET".to_bytes(), key.to_bytes(), value])?
+  }
+
+  // Sets `key`, removed after `ms` milliseconds.
+  fn set_for(self, key: String, value: String, ms: Int) -> ! {
+    self.do(["SET", key, value, "PX", "{ms}"])?
+  }
+
+  // Sets `key` only when it doesn't exist yet: true if it was set. With
+  // `ms` > 0 it's removed after that long: the usual lock.
+  fn set_new(self, key: String, value: String, ms: Int) -> Bool! {
+    let r = if ms > 0 {
+      self.do(["SET", key, value, "NX", "PX", "{ms}"])?
+    } else {
+      self.do(["SET", key, value, "NX"])?
+    }
+    not r.is_nil()
+  }
+
+  // Sets `key` and gives the value it had (none if it had none).
+  fn swap(self, key: String, value: String) -> String?! {
+    self.do(["SET", key, value, "GET"])?.text()
+  }
+
+  // The values of several keys at once, none for a missing one.
+  fn get_many(self, keys: List[String]) -> List[String?]! {
+    var args = ["MGET"]
+    for k in keys {
+      args.push(k)
+    }
+
+    var out: List[String?] = []
+    for r in self.do(args)?.list() {
+      out.push(r.text())
+    }
+    out
+  }
+
+  // Sets several keys at once, all or none.
+  fn set_many(self, values: Map[String, String]) -> ! {
+    var args = ["MSET"]
+    for k in values.keys() {
+      let v = values[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?
+  }
+
+  // Removes keys: how many existed.
+  fn delete(self, keys: List[String]) -> Int! {
+    var args = ["DEL"]
+    for k in keys {
+      args.push(k)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Removes keys without waiting for their memory to be freed (UNLINK).
+  fn unlink(self, keys: List[String]) -> Int! {
+    var args = ["UNLINK"]
+    for k in keys {
+      args.push(k)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // True when `key` exists.
+  fn exists(self, key: String) -> Bool! {
+    (self.do(["EXISTS", key])?.int() ?? 0) > 0
+  }
+
+  // Removes `key` after `ms` milliseconds: false when it doesn't exist.
+  fn expire(self, key: String, ms: Int) -> Bool! {
+    self.do(["PEXPIRE", key, "{ms}"])?.bool()
+  }
+
+  // Keeps `key` for good (no time limit): false when it had none.
+  fn persist(self, key: String) -> Bool! {
+    self.do(["PERSIST", key])?.bool()
+  }
+
+  // How long `key` has left, in ms: -1 with no limit, -2 when it doesn't
+  // exist.
+  fn ttl(self, key: String) -> Int! {
+    self.do(["PTTL", key])?.int() ?? -2
+  }
+
+  // The type of `key`: "string", "list", "hash", "set", "zset",
+  // "stream", or "none".
+  fn kind(self, key: String) -> String! {
+    self.do(["TYPE", key])?.text() ?? "none"
+  }
+
+  // Renames `key`. NotFound when it doesn't exist.
+  fn rename(self, key: String, to: String) -> ! {
+    self.do(["RENAME", key, to]) catch e {
+      if e.message.contains("no such key") {
+        return NotFound("redis: {key} doesn't exist", {"code": "ERR"})
+      }
+      return e
+    }
+  }
+
+  // Adds `by` to the number in `key` (0 when missing) and gives the result.
+  fn incr(self, key: String, by: Int) -> Int! {
+    self.do(["INCRBY", key, "{by}"])?.int() ?? 0
+  }
+
+  // Adds `by` to the decimal number in `key`.
+  fn incr_float(self, key: String, by: Float) -> Float! {
+    self.do(["INCRBYFLOAT", key, "{by}"])?.float() ?? 0.0
+  }
+
+  // Adds text to the end of `key`'s value: the new length.
+  fn append(self, key: String, value: String) -> Int! {
+    self.do(["APPEND", key, value])?.int() ?? 0
+  }
+
+  // Every key matching `pattern` ("user:*"), read in steps with SCAN, so
+  // the server is never blocked as it is by KEYS.
+  // In a cluster, every master's keys.
+  fn scan(self, pattern: String) -> List[String]! {
+    var out: List[String] = []
+    for node in self.masters()? {
+      for k in node.scan_with(["SCAN"], pattern)? {
+        out.push(k)
+      }
+    }
+    out
+  }
+
+  private fn scan_with(self, start: List[String], pattern: String) -> List[String]! {
+    var out: List[String] = []
+    var cursor = "0"
+
+    while true {
+      var args = start
+      args.push(cursor)
+      args.push("MATCH")
+      args.push(pattern)
+      args.push("COUNT")
+      args.push("1000")
+
+      let r = self.do(args)?.list()
+      cursor = if r.len() > 0 { r[0].text() ?? "0" } else { "0" }
+
+      if r.len() > 1 {
+        for k in r[1].list() {
+          out.push(k.text() ?? "")
+        }
+      }
+
+      if cursor == "0" {
+        break
+      }
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- hashes
+
+  // Sets fields of the hash at `key`: how many were new.
+  fn hset(self, key: String, fields: Map[String, String]) -> Int! {
+    var args = ["HSET", key]
+    for k in fields.keys() {
+      let v = fields[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // One field of a hash: none when it (or the hash) doesn't exist.
+  fn hget(self, key: String, field: String) -> String?! {
+    self.do(["HGET", key, field])?.text()
+  }
+
+  // Every field of a hash ({} when it doesn't exist).
+  fn hgetall(self, key: String) -> Map[String, String]! {
+    self.do(["HGETALL", key])?.string_map()
+  }
+
+  // Removes fields of a hash: how many existed.
+  fn hdel(self, key: String, fields: List[String]) -> Int! {
+    var args = ["HDEL", key]
+    for f in fields {
+      args.push(f)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Adds `by` to a number in a hash and gives the result.
+  fn hincr(self, key: String, field: String, by: Int) -> Int! {
+    self.do(["HINCRBY", key, field, "{by}"])?.int() ?? 0
+  }
+
+  // True when the hash has the field.
+  fn hexists(self, key: String, field: String) -> Bool! {
+    self.do(["HEXISTS", key, field])?.bool()
+  }
+
+  // The number of fields in a hash.
+  fn hlen(self, key: String) -> Int! {
+    self.do(["HLEN", key])?.int() ?? 0
+  }
+
+  // The fields of a hash whose name matches `pattern`, read with HSCAN.
+  fn hscan(self, key: String, pattern: String) -> Map[String, String]! {
+    var out: Map[String, String] = {}
+    let flat = self.scan_with(["HSCAN", key], pattern)?
+    var i = 0
+    while i + 1 < flat.len() {
+      out[flat[i]] = flat[i + 1]
+      i += 2
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  // Adds values to the front of a list: its new length.
+  fn lpush(self, key: String, values: List[String]) -> Int! {
+    self.do(prefixed(["LPUSH", key], values))?.int() ?? 0
+  }
+
+  // Adds values to the end of a list: its new length.
+  fn rpush(self, key: String, values: List[String]) -> Int! {
+    self.do(prefixed(["RPUSH", key], values))?.int() ?? 0
+  }
+
+  // Takes the first value of a list: none when it's empty.
+  fn lpop(self, key: String) -> String?! {
+    self.do(["LPOP", key])?.text()
+  }
+
+  // Takes the last value of a list: none when it's empty.
+  fn rpop(self, key: String) -> String?! {
+    self.do(["RPOP", key])?.text()
+  }
+
+  // Values `from` to `to` of a list, both included; -1 is the last.
+  fn lrange(self, key: String, from: Int, to: Int) -> List[String]! {
+    self.do(["LRANGE", key, "{from}", "{to}"])?.strings()
+  }
+
+  // The length of a list.
+  fn llen(self, key: String) -> Int! {
+    self.do(["LLEN", key])?.int() ?? 0
+  }
+
+  // Keeps only values `from` to `to` of a list.
+  fn ltrim(self, key: String, from: Int, to: Int) -> ! {
+    self.do(["LTRIM", key, "{from}", "{to}"])?
+  }
+
+  // Removes up to `count` values equal to `value` (0: all): how many.
+  fn lrem(self, key: String, count: Int, value: String) -> Int! {
+    self.do(["LREM", key, "{count}", value])?.int() ?? 0
+  }
+
+  // Waits up to `ms` for a value at the front of any of `keys` (0: for
+  // ever), and takes it: the key and the value, or none if time ran out.
+  fn blpop(self, keys: List[String], ms: Int) -> Popped?! {
+    self.blocking_pop("BLPOP", keys, ms)
+  }
+
+  // As blpop, from the end.
+  fn brpop(self, keys: List[String], ms: Int) -> Popped?! {
+    self.blocking_pop("BRPOP", keys, ms)
+  }
+
+  private fn blocking_pop(self, cmd: String, keys: List[String], ms: Int) -> Popped?! {
+    var args = [cmd]
+    for k in keys {
+      args.push(k)
+    }
+    args.push(seconds(ms))
+
+    let r = self.call(as_bytes(args), wait_for(ms))?
+    if r.is_nil() {
+      return none
+    }
+    let xs = r.strings()
+    Popped(xs[0], xs[1])
+  }
+
+  // Moves the first (or last) value of `from` to the front (or end) of
+  // `to`, atomically: the value, or none when `from` is empty. `from_end`
+  // and `to_end` say which ends: false is the front (LEFT).
+  fn lmove(self, from: String, to: String, from_end: Bool, to_end: Bool) -> String?! {
+    self.do(["LMOVE", from, to, side(from_end), side(to_end)])?.text()
+  }
+
+  // lmove, waiting up to `ms` for a value (0: for ever): the reliable
+  // queue, where a taken job sits in a second list until it's done.
+  fn blmove(self, from: String, to: String, from_end: Bool, to_end: Bool, ms: Int) -> String?! {
+    let args = ["BLMOVE", from, to, side(from_end), side(to_end), seconds(ms)]
+    self.call(as_bytes(args), wait_for(ms))?.text()
+  }
+
+  // ---------------------------------------------------------------- sets
+
+  // Adds members to a set: how many were new.
+  fn sadd(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["SADD", key], members))?.int() ?? 0
+  }
+
+  // Removes members of a set: how many were there.
+  fn srem(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["SREM", key], members))?.int() ?? 0
+  }
+
+  // Every member of a set.
+  fn smembers(self, key: String) -> List[String]! {
+    self.do(["SMEMBERS", key])?.strings()
+  }
+
+  // True when `member` is in the set.
+  fn sismember(self, key: String, member: String) -> Bool! {
+    self.do(["SISMEMBER", key, member])?.bool()
+  }
+
+  // The number of members of a set.
+  fn scard(self, key: String) -> Int! {
+    self.do(["SCARD", key])?.int() ?? 0
+  }
+
+  // Members in every one of the sets.
+  fn sinter(self, keys: List[String]) -> List[String]! {
+    self.do(prefixed(["SINTER"], keys))?.strings()
+  }
+
+  // Members in any of the sets.
+  fn sunion(self, keys: List[String]) -> List[String]! {
+    self.do(prefixed(["SUNION"], keys))?.strings()
+  }
+
+  // ---------------------------------------------------------------- sorted sets
+
+  // Adds or updates members with their scores: how many were new.
+  fn zadd(self, key: String, scores: Map[String, Float]) -> Int! {
+    var args = ["ZADD", key]
+    for m in scores.keys() {
+      let s = scores[m] ?? 0.0
+      args.push("{s}")
+      args.push(m)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // A member's score: none when it isn't there.
+  fn zscore(self, key: String, member: String) -> Float?! {
+    self.do(["ZSCORE", key, member])?.float()
+  }
+
+  // Adds `by` to a member's score and gives the new one.
+  fn zincr(self, key: String, member: String, by: Float) -> Float! {
+    self.do(["ZINCRBY", key, "{by}", member])?.float() ?? 0.0
+  }
+
+  // Members by rank, `from` to `to` (0 is the lowest score, -1 the
+  // highest), with their scores.
+  fn zrange(self, key: String, from: Int, to: Int) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, "{from}", "{to}", "WITHSCORES"])?)
+  }
+
+  // Members by rank from the highest score.
+  fn zrevrange(self, key: String, from: Int, to: Int) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, "{from}", "{to}", "REV", "WITHSCORES"])?)
+  }
+
+  // Members with a score from `min` to `max`, both included.
+  fn zrange_by_score(self, key: String, min: Float, max: Float) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, score_text(min), score_text(max), "BYSCORE", "WITHSCORES"])?)
+  }
+
+  // A member's rank from the lowest score (0 first): none when absent.
+  fn zrank(self, key: String, member: String) -> Int?! {
+    self.do(["ZRANK", key, member])?.int()
+  }
+
+  // Removes members: how many were there.
+  fn zrem(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["ZREM", key], members))?.int() ?? 0
+  }
+
+  // The number of members.
+  fn zcard(self, key: String) -> Int! {
+    self.do(["ZCARD", key])?.int() ?? 0
+  }
+
+  // How many members have a score from `min` to `max`.
+  fn zcount(self, key: String, min: Float, max: Float) -> Int! {
+    self.do(["ZCOUNT", key, score_text(min), score_text(max)])?.int() ?? 0
+  }
+
+  // Takes the `n` members with the lowest scores.
+  fn zpopmin(self, key: String, n: Int) -> List[Scored]! {
+    scored(self.do(["ZPOPMIN", key, "{n}"])?)
+  }
+
+  // Takes the `n` members with the highest scores.
+  fn zpopmax(self, key: String, n: Int) -> List[Scored]! {
+    scored(self.do(["ZPOPMAX", key, "{n}"])?)
+  }
+
+  // Waits up to `ms` (0: for ever) for the lowest member of any of `keys`.
+  fn bzpopmin(self, keys: List[String], ms: Int) -> Scored?! {
+    var args = prefixed(["BZPOPMIN"], keys)
+    args.push(seconds(ms))
+
+    let r = self.call(as_bytes(args), wait_for(ms))?
+    if r.is_nil() {
+      return none
+    }
+    let xs = r.list()
+    Scored(xs[1].text() ?? "", xs[2].float() ?? 0.0)
+  }
+
+  // ---------------------------------------------------------------- places (geo)
+
+  // Adds places by longitude and latitude: how many were new.
+  fn geoadd(self, key: String, places: Map[String, Place]) -> Int! {
+    var args = ["GEOADD", key]
+    for name in places.keys() {
+      let p = places[name] ?? Place(0.0, 0.0)
+      args.push("{p.lon}")
+      args.push("{p.lat}")
+      args.push(name)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Where a place is: none when it isn't there.
+  fn geopos(self, key: String, name: String) -> Place?! {
+    let xs = self.do(["GEOPOS", key, name])?.list()
+    if xs.len() == 0 or xs[0].is_nil() {
+      return none
+    }
+    let p = xs[0].list()
+    Place(p[0].float() ?? 0.0, p[1].float() ?? 0.0)
+  }
+
+  // The distance between two places, in metres: none when one isn't there.
+  fn geodist(self, key: String, a: String, b: String) -> Float?! {
+    self.do(["GEODIST", key, a, b, "m"])?.float()
+  }
+
+  // The places within `metres` of a point, nearest first, with their
+  // distance in metres.
+  fn geosearch(self, key: String, at: Place, metres: Float) -> List[Near]! {
+    near(self.do(["GEOSEARCH", key, "FROMLONLAT", "{at.lon}", "{at.lat}", "BYRADIUS", "{metres}", "m", "ASC", "WITHDIST"])?)
+  }
+
+  // The places within `metres` of a place already in the set, nearest
+  // first (the place itself included).
+  fn geosearch_from(self, key: String, name: String, metres: Float) -> List[Near]! {
+    near(self.do(["GEOSEARCH", key, "FROMMEMBER", name, "BYRADIUS", "{metres}", "m", "ASC", "WITHDIST"])?)
+  }
+
+  // ---------------------------------------------------------------- counting (HyperLogLog)
+
+  // Counts values seen, in about 12 KB however many there are (an
+  // estimate, within about 1%): true when the estimate changed.
+  fn pfadd(self, key: String, values: List[String]) -> Bool! {
+    self.do(prefixed(["PFADD", key], values))?.bool()
+  }
+
+  // About how many different values `keys` have seen together.
+  fn pfcount(self, keys: List[String]) -> Int! {
+    self.do(prefixed(["PFCOUNT"], keys))?.int() ?? 0
+  }
+
+  // Joins the counts of `keys` into `into`.
+  fn pfmerge(self, into: String, keys: List[String]) -> ! {
+    self.do(prefixed(["PFMERGE", into], keys))?
+  }
+
+  // ---------------------------------------------------------------- bits
+
+  // Sets the bit at `offset` (true is 1): what it was.
+  fn setbit(self, key: String, offset: Int, on: Bool) -> Bool! {
+    self.do(["SETBIT", key, "{offset}", if on { "1" } else { "0" }])?.bool()
+  }
+
+  // The bit at `offset` (false past the end).
+  fn getbit(self, key: String, offset: Int) -> Bool! {
+    self.do(["GETBIT", key, "{offset}"])?.bool()
+  }
+
+  // How many bits are 1.
+  fn bitcount(self, key: String) -> Int! {
+    self.do(["BITCOUNT", key])?.int() ?? 0
+  }
+
+  // The first bit that is `on`: none when there isn't one.
+  fn bitpos(self, key: String, on: Bool) -> Int?! {
+    let at = self.do(["BITPOS", key, if on { "1" } else { "0" }])?.int() ?? -1
+    if at < 0 {
+      return none
+    }
+    at
+  }
+
+  // Joins `keys` bit by bit into `into` ("AND", "OR", "XOR", or "NOT" of
+  // one key): the length of the result, in bytes.
+  fn bitop(self, op: String, into: String, keys: List[String]) -> Int! {
+    self.do(prefixed(["BITOP", op, into], keys))?.int() ?? 0
+  }
+
+  // ---------------------------------------------------------------- the server
+
+  // Subscribes on this connection's server (a cluster: any master; the
+  // cluster passes messages on).
+  fn subscribe(self, channels: List[String]) -> Subscriber! {
+    match self.link {
+      Clustered(box) -> {
+        let nodes = masters_of(box)?
+        if nodes.len() == 0 {
+          return Unavailable("redis: no node of the cluster serves any slot", {"code": "CLUSTERDOWN"})
+        }
+        return start_subscribe(nodes[0].cfg, channels)
+      }
+      _ -> {}
+    }
+    start_subscribe(self.cfg, channels)
+  }
+
+  // Subscribes to sharded channels (SSUBSCRIBE, Redis 7): in a cluster,
+  // each on the master holding its slot, followed when the slot moves.
+  fn subscribe_sharded(self, channels: List[String]) -> Subscriber! {
+    match self.link {
+      Clustered(box) -> return start_sharded(self.cfg, box, channels)
+      _ -> {}
+    }
+    start_sharded(self.cfg, none, channels)
+  }
+
+  // Publishes to a sharded channel: how many subscribers got it.
+  fn spublish(self, channel: String, message: String) -> Int! {
+    self.do(["SPUBLISH", channel, message])?.int() ?? 0
+  }
+
+  // PING: "PONG" when the server answers.
+  fn ping(self) -> String! {
+    self.do(["PING"])?.text() ?? ""
+  }
+
+  // Sends `message` to every subscriber of `channel`: how many got it.
+  fn publish(self, channel: String, message: String) -> Int! {
+    self.do(["PUBLISH", channel, message])?.int() ?? 0
+  }
+
+  // The number of keys in this connection's database (in a cluster, on
+  // every master together).
+  fn dbsize(self) -> Int! {
+    var n = 0
+    for node in self.masters()? {
+      n += node.do(["DBSIZE"])?.int() ?? 0
+    }
+    n
+  }
+
+  // Removes every key of this connection's database (in a cluster, on
+  // every master).
+  fn flushdb(self) -> ! {
+    for node in self.masters()? {
+      node.do(["FLUSHDB"])?
+    }
+  }
+
+  // INFO, one section or all (""), as a Map: {"redis_version": "7.4.1"}.
+  fn info(self, section: String) -> Map[String, String]! {
+    let args = if section == "" { ["INFO"] } else { ["INFO", section] }
+    var out: Map[String, String] = {}
+
+    for line in (self.do(args)?.text() ?? "").split("\n") {
+      let l = line.trim()
+      if l == "" or l.starts_with("#") {
+        continue
+      }
+      match l.find(":") {
+        some(at) -> out[l.slice(0, at)] = l.slice(at + 1, l.len())
+        none -> {}
+      }
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- pipelines
+
+  // A pipeline: commands collected, then sent together in one round trip.
+  //
+  //   let replies = r.pipeline()
+  //     .add(["INCR", "visits"])
+  //     .add(["EXPIRE", "visits", "60"])
+  //     .run()
+  fn pipeline(self) -> Pipeline {
+    Pipeline(self, [])
+  }
+
+  // ---------------------------------------------------------------- transactions
+
+  // Runs commands as one transaction (MULTI ... EXEC): no other client's
+  // command runs between them. Each command's own result: a command can
+  // fail (WRONGTYPE) while the others still run, as in Redis itself. A
+  // command the server refuses before running anything (a wrong number of
+  // arguments) fails the whole transaction with Conflict, and none runs.
+  fn multi(self, cmds: List[List[String]]) -> List[Reply!]! {
+    // Without WATCH, EXEC is never aborted.
+    self.transact(cmds)? ?? []
+  }
+
+  // Optimistic locking: watches `keys`, lets `f` read them (with this
+  // connection) and say what to write, then writes it as one transaction,
+  // only if no watched key changed in the meantime. When one did, nothing
+  // is written and the call fails with Conflict (fields "watch": "yes"):
+  // call it again to retry with fresh values.
+  //
+  //   r.watch(["stock:42"], fn(c) -> List[List[String]]! {
+  //     let left = (c.get("stock:42")? ?? "0").to_int() ?? 0
+  //     if left < 1 {
+  //       return Conflict("sold out")
+  //     }
+  //     [["DECR", "stock:42"], ["RPUSH", "orders", "42"]]
+  //   })
+  fn watch(self, keys: List[String], f: fn(Conn) -> List[List[String]]!) -> List[Reply!]! {
+    match self.link {
+      // In a cluster: on the node holding the keys (one hash slot).
+      Clustered(box) -> {
+        let node = self.master_for(box, as_bytes(prefixed(["WATCH"], keys)))?
+        return node.watch(keys, f)
+      }
+      Pooled(box) -> {
+        // One connection for the whole of it: WATCH holds on that one.
+        let c = self.lend_from(box)?
+        let out = c.watch(keys, f) catch e {
+          box.send(Give(c.lent, not broken(e)))
+          return e
+        }
+        box.send(Give(c.lent, true))
+        return out
+      }
+      _ -> {}
+    }
+
+    self.call(as_bytes(prefixed(["WATCH"], keys)), 0)?
+
+    let cmds = f(self) catch e {
+      self.call(["UNWATCH".to_bytes()], 0) catch ignored {}
+      return e
+    }
+
+    match self.transact(cmds)? {
+      some(results) -> results
+      none -> Conflict("redis: a watched key changed: nothing was written", {"watch": "yes"})
+    }
+  }
+
+  // MULTI, the commands, EXEC, in one round trip: none when EXEC says the
+  // transaction was aborted (a watched key changed).
+  private fn transact(self, cmds: List[List[String]]) -> List[Reply!]?! {
+    match self.link {
+      // In a cluster: on the node holding the first command's key (all
+      // keys must share its hash slot, or the node refuses: CROSSSLOT).
+      Clustered(box) -> {
+        if cmds.len() == 0 {
+          return []
+        }
+        let node = self.master_for(box, as_bytes(cmds[0]))?
+        return node.transact(cmds)
+      }
+      _ -> {}
+    }
+
+    var all: List[List[Bytes]] = [["MULTI".to_bytes()]]
+    for c in cmds {
+      refuse(as_bytes(c))?
+      all.push(as_bytes(c))
+    }
+    all.push(["EXEC".to_bytes()])
+
+    let replies = self.round(true, all, 0)?
+
+    // A command refused while queuing: EXEC answers EXECABORT. (The
+    // replies before EXEC: MULTI's, then each command's QUEUED.)
+    let exec = replies[replies.len() - 1]
+    match exec {
+      ServerError(code, message) -> {
+        for i in 0..replies.len() - 1 {
+          match replies[i] {
+            ServerError(c2, m2) -> {
+              if c2 != "EXECABORT" {
+                return Conflict("redis: the transaction was refused, nothing ran: {m2}", {"code": c2})
+              }
+            }
+            _ -> {}
+          }
+        }
+        // EXEC failed on its own (a permission, the server): its error.
+        match failure_of(code, message) {
+          err(e) -> return e
+          ok(_) -> {}
+        }
+      }
+      Nil -> return none
+      _ -> {}
+    }
+
+    var out: List[Reply!] = []
+    for r in exec.list() {
+      match r {
+        ServerError(code, message) -> out.push(failure_of(code, message))
+        _ -> out.push(r)
+      }
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- scripts
+
+  // Runs a Lua script with its keys and arguments. The script is sent by
+  // its SHA-1 (EVALSHA), and in full only the first time a server doesn't
+  // know it, as go-redis and redis-rs do.
+  fn eval(self, s: Script, keys: List[String], args: List[String]) -> Reply! {
+    var tail = ["{keys.len()}"]
+    for k in keys {
+      tail.push(k)
+    }
+    for a in args {
+      tail.push(a)
+    }
+
+    let by_sha = self.do(prefixed(["EVALSHA", s.sha], tail)) catch e {
+      if (e.fields["code"] ?? "") == "NOSCRIPT" {
+        return self.do(prefixed(["EVAL", s.source], tail))
+      }
+      return e
+    }
+    by_sha
+  }
+
+  // Loads a script without running it (SCRIPT LOAD), so later calls never
+  // send it in full.
+  // In a cluster, on every master.
+  fn load(self, s: Script) -> ! {
+    for node in self.masters()? {
+      node.do(["SCRIPT", "LOAD", s.source])?
+    }
+  }
+
+  // Runs a function from a library loaded with FUNCTION LOAD (Redis 7).
+  fn fcall(self, name: String, keys: List[String], args: List[String]) -> Reply! {
+    var cmd = ["FCALL", name, "{keys.len()}"]
+    for k in keys {
+      cmd.push(k)
+    }
+    for a in args {
+      cmd.push(a)
+    }
+    self.do(cmd)
+  }
+
+  // ---------------------------------------------------------------- streams
+
+  // Adds an entry to a stream: its id ("1718000000000-0"). `id` is "*" for
+  // one the server makes. `max_len` > 0 keeps the stream to about that
+  // many entries (MAXLEN ~), so it never grows without end.
+  fn xadd(self, key: String, id: String, fields: Map[String, String], max_len: Int) -> String! {
+    var args = ["XADD", key]
+    if max_len > 0 {
+      args.push("MAXLEN")
+      args.push("~")
+      args.push("{max_len}")
+    }
+    args.push(id)
+    for k in fields.keys() {
+      let v = fields[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?.text() ?? ""
+  }
+
+  // The number of entries in a stream.
+  fn xlen(self, key: String) -> Int! {
+    self.do(["XLEN", key])?.int() ?? 0
+  }
+
+  // Entries from `from` to `to` ("-" and "+" for the ends), at most
+  // `count` (0: all).
+  fn xrange(self, key: String, from: String, to: String, count: Int) -> List[Entry]! {
+    var args = ["XRANGE", key, from, to]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    entries(self.do(args)?)
+  }
+
+  // Removes entries by id: how many existed.
+  fn xdel(self, key: String, ids: List[String]) -> Int! {
+    self.do(prefixed(["XDEL", key], ids))?.int() ?? 0
+  }
+
+  // Keeps about the newest `max_len` entries: how many were removed.
+  fn xtrim(self, key: String, max_len: Int) -> Int! {
+    self.do(["XTRIM", key, "MAXLEN", "~", "{max_len}"])?.int() ?? 0
+  }
+
+  // Reads entries after `after` (an id, or "$" for only new ones) from
+  // one stream, waiting up to `ms` for some (0: don't wait; -1: for
+  // ever).
+  fn xread(self, key: String, after: String, count: Int, ms: Int) -> List[Entry]! {
+    var args = ["XREAD"]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    if ms != 0 {
+      args.push("BLOCK")
+      args.push(if ms < 0 { "0" } else { "{ms}" })
+    }
+    args.push("STREAMS")
+    args.push(key)
+    args.push(after)
+
+    let r = self.call(as_bytes(args), if ms != 0 { wait_for(if ms < 0 { 0 } else { ms }) } else { 0 })?
+    first_stream(r)
+  }
+
+  // Creates a consumer group reading `key` from `from` ("$": only new
+  // entries; "0": from the start), creating the stream if needed. A group
+  // that already exists is left as it is.
+  fn xgroup_create(self, key: String, group: String, from: String) -> ! {
+    self.do(["XGROUP", "CREATE", key, group, from, "MKSTREAM"]) catch e {
+      if (e.fields["code"] ?? "") == "BUSYGROUP" {
+        return
+      }
+      return e
+    }
+  }
+
+  // Reads entries for `consumer` of `group`: ">" for ones no consumer has
+  // had yet, or "0" for this consumer's own pending ones (after a crash).
+  // Waits up to `ms` (0: don't wait; -1: for ever).
+  fn xreadgroup(self, key: String, group: String, consumer: String, after: String, count: Int, ms: Int) -> List[Entry]! {
+    var args = ["XREADGROUP", "GROUP", group, consumer]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    if ms != 0 {
+      args.push("BLOCK")
+      args.push(if ms < 0 { "0" } else { "{ms}" })
+    }
+    args.push("STREAMS")
+    args.push(key)
+    args.push(after)
+
+    let r = self.call(as_bytes(args), if ms != 0 { wait_for(if ms < 0 { 0 } else { ms }) } else { 0 })?
+    first_stream(r)
+  }
+
+  // Marks entries as done for `group`: how many were pending.
+  fn xack(self, key: String, group: String, ids: List[String]) -> Int! {
+    self.do(prefixed(["XACK", key, group], ids))?.int() ?? 0
+  }
+
+  // Entries of `group` taken but never acknowledged, at most `count`.
+  fn xpending(self, key: String, group: String, count: Int) -> List[Pending]! {
+    let r = self.do(["XPENDING", key, group, "-", "+", "{count}"])?
+    var out: List[Pending] = []
+    for p in r.list() {
+      let xs = p.list()
+      out.push(Pending(xs[0].text() ?? "", xs[1].text() ?? "", xs[2].int() ?? 0, xs[3].int() ?? 0))
+    }
+    out
+  }
+
+  // Takes over entries idle for at least `min_idle` ms, for `consumer`
+  // (XAUTOCLAIM, Redis 6.2): the entries, and where to continue ("0-0"
+  // when done). The way to pick up the work of a consumer that crashed.
+  fn xautoclaim(self, key: String, group: String, consumer: String, min_idle: Int, from: String, count: Int) -> Claimed! {
+    let r = self.do(["XAUTOCLAIM", key, group, consumer, "{min_idle}", from, "COUNT", "{count}"])?
+    let xs = r.list()
+    Claimed(xs[0].text() ?? "0-0", entries(xs[1]))
+  }
+
+  // Takes over the given entries, idle for at least `min_idle` ms.
+  fn xclaim(self, key: String, group: String, consumer: String, min_idle: Int, ids: List[String]) -> List[Entry]! {
+    entries(self.do(prefixed(["XCLAIM", key, group, consumer, "{min_idle}"], ids))?)
+  }
+
+  // ---------------------------------------------------------------- tracing
+
+  // A copy of the connection that tells `start` and `end` about every
+  // command, as go-redis calls its hooks. observe.db_start and
+  // observe.db_end fit:
+  //
+  //   let r = redis.connect(url).traced(observe.db_start, observe.db_end)
+  //
+  // `start` gets the OpenTelemetry attributes (db.system.name "redis",
+  // db.namespace, db.operation.name, server.address, server.port) and
+  // gives a token; `end` gets the token and, after a failure, error.type
+  // and error.message. Values are never sent: only command names.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  private fn trace_start(self, cmds: List[List[Bytes]]) -> String {
+    match self.tracer {
+      none -> ""
+      some(t) -> {
+        var op = ""
+        for cmd in cmds {
+          let name = if cmd.len() > 0 { (cmd[0].to_string() ?? "?").upper() } else { "?" }
+          if op == "" {
+            op = name
+          } else if cmds.len() > 1 and not op.starts_with("PIPELINE") {
+            op = if op == "MULTI" { "MULTI" } else { "PIPELINE" }
+          }
+        }
+        let start = t.start
+        start([
+          "db.system.name", "redis",
+          "db.namespace", "{self.cfg.db}",
+          "db.operation.name", op,
+          "server.address", self.cfg.host,
+          "server.port", "{self.cfg.port}"
+        ])
+      }
+    }
+  }
+
+  private fn trace_end(self, token: String, failed: Error?) {
+    match self.tracer {
+      none -> {}
+      some(t) -> {
+        match failed {
+          none -> {
+            let end = t.end
+            end(token, [])
+          }
+          some(e) -> {
+            // The server's code, else what happened to the connection.
+            let code = e.fields["code"] ?? (if (e.fields["timeout"] ?? "") == "yes" { "timeout" } else { "unavailable" })
+            let end = t.end
+            end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+          }
+        }
+      }
+    }
+  }
+}
+
+// The two ends of a popped value.
+type Popped {
+  key: String
+  value: String
+}
+
+// A sorted-set member and its score.
+type Scored {
+  member: String
+  score: Float
+}
+
+// A place on Earth: longitude, then latitude, in degrees (as Redis takes
+// them).
+type Place {
+  lon: Float
+  lat: Float
+}
+
+// A place found near a point, and how far it is, in metres.
+type Near {
+  name: String
+  metres: Float
+}
+
+// A stream entry.
+type Entry {
+  id: String
+  fields: Map[String, String]
+}
+
+// An entry taken by a consumer of a group and not yet acknowledged.
+type Pending {
+  id: String
+  consumer: String
+  idle_ms: Int
+  deliveries: Int
+}
+
+// What xautoclaim took, and where to continue.
+type Claimed {
+  next: String
+  entries: List[Entry]
+}
+
+// A Lua script, named by its SHA-1.
+type Script {
+  source: String
+  sha: String
+}
+
+// A script, ready to run with Conn.eval.
+fn script(source: String) -> Script {
+  Script(source, sha1_hex(source.to_bytes()))
+}
+
+// Commands collected to be sent together.
+type Pipeline {
+  conn: Conn
+  cmds: List[List[Bytes]]
+
+  // Adds a command.
+  fn add(self, args: List[String]) -> Pipeline {
+    var p = self
+    p.cmds.push(as_bytes(args))
+    p
+  }
+
+  // Adds a command with arguments as Bytes.
+  fn add_bytes(self, args: List[Bytes]) -> Pipeline {
+    var p = self
+    p.cmds.push(args)
+    p
+  }
+
+  // The number of commands collected.
+  fn len(self) -> Int {
+    self.cmds.len()
+  }
+
+  // Sends every command at once and gives each one's own result, in
+  // order: a command that fails doesn't stop the others. The call itself
+  // fails only when the server can't be reached.
+  fn run(self) -> List[Reply!]! {
+    if self.cmds.len() == 0 {
+      return []
+    }
+    for c in self.cmds {
+      refuse(c)?
+    }
+
+    let replies = self.conn.round(true, self.cmds, 0)?
+    var out: List[Reply!] = []
+    for r in replies {
+      match r {
+        ServerError(code, message) -> out.push(failure_of(code, message))
+        _ -> out.push(r)
+      }
+    }
+    out
+  }
+}
+
+// Who hears about each command.
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+// ================================================================ helpers for commands
+
+private fn as_bytes(args: List[String]) -> List[Bytes] {
+  var out: List[Bytes] = []
+  for a in args {
+    out.push(a.to_bytes())
+  }
+  out
+}
+
+private fn prefixed(start: List[String], rest: List[String]) -> List[String] {
+  var out = start
+  for r in rest {
+    out.push(r)
+  }
+  out
+}
+
+// Milliseconds as the seconds blocking commands take ("1.5"; "0" waits
+// for ever).
+private fn seconds(ms: Int) -> String {
+  if ms <= 0 {
+    return "0"
+  }
+  let whole = ms / 1000
+  let part = ms % 1000
+  if part == 0 {
+    return "{whole}"
+  }
+  let digits = "{1000 + part}".slice(1, 4)
+  "{whole}.{digits}"
+}
+
+// How much longer than the usual time limit a blocking command may take:
+// its own wait, and a second for the answer to travel. A wait for ever
+// waits for ever.
+private fn wait_for(ms: Int) -> Int {
+  if ms <= 0 {
+    return 0 - 1
+  }
+  ms + 1000
+}
+
+private fn side(end: Bool) -> String {
+  if end { "RIGHT" } else { "LEFT" }
+}
+
+private fn score_text(x: Float) -> String {
+  if x == 1.0 / 0.0 {
+    return "+inf"
+  }
+  if x == -1.0 / 0.0 {
+    return "-inf"
+  }
+  "{x}"
+}
+
+// GEOSEARCH ... WITHDIST: [name, distance] pairs.
+private fn near(r: Reply) -> List[Near] {
+  var out: List[Near] = []
+  for x in r.list() {
+    let pair = x.list()
+    out.push(Near(pair[0].text() ?? "", pair[1].float() ?? 0.0))
+  }
+  out
+}
+
+private fn scored(r: Reply) -> List[Scored] {
+  var out: List[Scored] = []
+  let xs = r.list()
+
+  // RESP3 answers pairs as small arrays; RESP2 as one flat array.
+  if xs.len() > 0 and xs[0].list().len() == 2 {
+    for p in xs {
+      let pair = p.list()
+      out.push(Scored(pair[0].text() ?? "", pair[1].float() ?? 0.0))
+    }
+    return out
+  }
+
+  var i = 0
+  while i + 1 < xs.len() {
+    out.push(Scored(xs[i].text() ?? "", xs[i + 1].float() ?? 0.0))
+    i += 2
+  }
+  out
+}
+
+private fn entries(r: Reply) -> List[Entry] {
+  var out: List[Entry] = []
+  for e in r.list() {
+    let xs = e.list()
+    if xs.len() < 2 {
+      continue
+    }
+    out.push(Entry(xs[0].text() ?? "", xs[1].string_map()))
+  }
+  out
+}
+
+// XREAD's answer for one stream: [[key, entries]] (RESP2), or
+// {key: entries} (RESP3); none when nothing came.
+private fn first_stream(r: Reply) -> List[Entry] {
+  match r {
+    Pairs(xs) -> if xs.len() > 1 { entries(xs[1]) } else { [] }
+    Items(xs) -> if xs.len() > 0 and xs[0].list().len() > 1 { entries(xs[0].list()[1]) } else { [] }
+    _ -> []
+  }
+}
+
+// Commands that change the connection itself, which `do` doesn't run (see
+// Conn.do).
+private fn refuse(args: List[Bytes]) -> ! {
+  if args.len() == 0 {
+    return Invalid("redis: a command needs at least its name")
+  }
+
+  let name = (args[0].to_string() ?? "").upper()
+  let advice = match name {
+    "SELECT" -> "put the database in the address (redis://host:6379/2)"
+    "MULTI" -> "use r.multi(commands)"
+    "EXEC" -> "use r.multi(commands)"
+    "DISCARD" -> "use r.multi(commands)"
+    "WATCH" -> "use r.watch(keys, fn(c) -> ...)"
+    "UNWATCH" -> "use r.watch(keys, fn(c) -> ...)"
+    "SUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "PSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "SSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "UNSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "PUNSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "MONITOR" -> "run it in redis-cli"
+    "HELLO" -> "the connection says HELLO itself (?protocol=2 for RESP2)"
+    "RESET" -> "open a new connection"
+    "QUIT" -> "use r.close()"
+    _ -> ""
+  }
+
+  if advice != "" {
+    return Invalid("redis: {name} changes the connection itself, which may be shared: {advice}", {"command": name})
+  }
+}
+
+// A failure that leaves a connection unusable.
+private fn broken(e: Error) -> Bool {
+  (e.fields["broken"] ?? "") == "yes"
+}
+
+// Replies that leave a connection unusable: READONLY (a replica, after a
+// failover).
+private fn healthy_after(replies: List[Reply]) -> Bool {
+  for r in replies {
+    match r {
+      ServerError(code, _) -> {
+        if code == "READONLY" {
+          return false
+        }
+      }
+      _ -> {}
+    }
+  }
+  true
+}
+
+// ================================================================ connecting
+
+/*
+  Connects to the server at `url`:
+
+    redis://localhost:6379
+    redis://:secret@cache.montreal.local:6379/2
+    redis://app:secret@cache.montreal.local/0?timeout=2000
+    rediss://cache.montreal.local:6380?ca_file=ca.pem    TLS, checked
+
+  The user and password log in (AUTH, with Redis 6 ACL users), the path
+  picks the database (0 by default). Settings, after `?`:
+
+    connect_timeout   ms to reach the server and log in (10000)
+    timeout           ms to wait for each answer (0: as long as it takes)
+    client_name       shown by CLIENT LIST ("binx" by default)
+    protocol          3 (RESP3, the default) or 2
+    ca_file           certificate authorities to trust, for rediss://
+    cert, key         a client certificate and its key, for rediss://
+
+  The connection speaks RESP3 when the server knows it (Redis 6 and
+  newer), and RESP2 with older ones.
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}
+
+// What a connection is opened with.
+type Config {
+  host: String
+  port: Int
+  user: String
+  password: String
+  db: Int
+  tls: Bool
+  ca_file: String
+  cert: String
+  key: String
+  connect_timeout: Int
+  timeout: Int
+  client_name: String
+  protocol: Int
+
+  // Sentinel: where to ask, and the master's name ("" for none).
+  sentinels: List[String]
+  master: String
+  sentinel_user: String
+  sentinel_password: String
+
+  // Cluster: read-only commands go to a master's replicas.
+  replicas: Bool
+
+  // This connection reads from a replica (READONLY after logging in).
+  readonly: Bool
+
+  // Opens a connection with these settings, and logs in.
+  fn open(self) -> Conn! {
+    if self.master != "" {
+      return self.open_through_sentinel()
+    }
+    self.open_at(self.host, self.port)
+  }
+
+  private fn open_at(self, host: String, port: Int) -> Conn! {
+    let deadline = time.now_ms() + self.connect_timeout
+    let link = self.reach(host, port)?
+
+    var cfg = self
+    cfg.host = host
+    cfg.port = port
+
+    let c = Conn(link, cfg, "", 3, -1, none)
+    let ready = login(c, deadline) catch e {
+      link.shut()
+      return e
+    }
+    ready
+  }
+
+  // Asks each sentinel in turn where the master is, connects there, and
+  // checks it really is the master (ROLE): during a failover a sentinel
+  // can still name the old one for a moment.
+  private fn open_through_sentinel(self) -> Conn! {
+    var last = "no sentinel was given"
+
+    for addr in self.sentinels {
+      let hp = host_port(addr, 26379) catch e {
+        last = e.message
+        continue
+      }
+
+      var sc = self
+      sc.master = ""
+      sc.user = self.sentinel_user
+      sc.password = self.sentinel_password
+      sc.db = 0
+
+      let s = sc.open_at(hp.host, hp.port) catch e {
+        last = e.message
+        continue
+      }
+
+      let found = s.do(["SENTINEL", "get-master-addr-by-name", self.master]) catch e {
+        s.close()
+        last = e.message
+        continue
+      }
+      s.close()
+
+      let xs = found.strings()
+      if xs.len() != 2 {
+        last = "sentinel {addr} doesn't know a master named {self.master}"
+        continue
+      }
+
+      var mc = self
+      mc.master = ""
+      let m = mc.open_at(xs[0], xs[1].to_int() ?? 6379) catch e {
+        last = e.message
+        continue
+      }
+
+      let role = m.do(["ROLE"]) catch e {
+        m.close()
+        last = e.message
+        continue
+      }
+      let first = role.list()
+      if first.len() == 0 or (first[0].text() ?? "") != "master" {
+        m.close()
+        last = "{xs[0]}:{xs[1]} isn't the master yet (a failover is under way)"
+        continue
+      }
+
+      var named = m
+      named.cfg.sentinels = self.sentinels
+      named.cfg.master = self.master
+      return named
+    }
+
+    Unavailable("redis: no sentinel could give the master {self.master}: {last}")
+  }
+
+  // The socket, plain or TLS, within connect_timeout.
+  private fn reach(self, host: String, port: Int) -> Link! {
+    let tcp = net.connect_within(host, port, self.connect_timeout) catch e {
+      return Unavailable("redis: can't reach {host}:{port}: {e.message}")
+    }
+
+    if not self.tls {
+      return Plain(tcp)
+    }
+
+    var client = tls.client()
+    client.ca_file = self.ca_file
+    client.cert = self.cert
+    client.key = self.key
+
+    let secure = tls.upgrade_using(tcp, host, client, time.now_ms() + self.connect_timeout) catch e {
+      return Unavailable("redis: TLS with {host}:{port} failed: {e.message}")
+    }
+    Secure(secure)
+  }
+}
+
+// ================================================================ logging in
+
+// Logs in and picks the database: HELLO 3 with AUTH and SETNAME when the
+// server knows RESP3, AUTH and CLIENT SETNAME otherwise.
+private fn login(conn: Conn, deadline: Int) -> Conn! {
+  var c = conn
+  var spoken = false
+
+  if conn.cfg.protocol == 3 {
+    var hello = ["HELLO", "3"]
+    if conn.cfg.password != "" {
+      hello.push("AUTH")
+      hello.push(if conn.cfg.user == "" { "default" } else { conn.cfg.user })
+      hello.push(conn.cfg.password)
+    }
+    hello.push("SETNAME")
+    hello.push(conn.cfg.client_name)
+
+    let answer = ask(conn, hello, deadline)?
+    match answer {
+      ServerError(code, message) -> {
+        // Older than Redis 6 (no HELLO), or RESP3 turned off: RESP2.
+        let old = message.contains("unknown command") or code == "NOPROTO"
+        if not old {
+          let _ = failure_of(code, message)?
+        }
+      }
+      _ -> {
+        spoken = true
+        c.protocol = 3
+        c.version = (answer.map()["version"] ?? Nil).text() ?? ""
+      }
+    }
+  }
+
+  if not spoken {
+    c.protocol = 2
+
+    if conn.cfg.password != "" {
+      let auth = if conn.cfg.user == "" {
+        ["AUTH", conn.cfg.password]
+      } else {
+        ["AUTH", conn.cfg.user, conn.cfg.password]
+      }
+      match ask(conn, auth, deadline)? {
+        ServerError(code, message) -> {
+          let _ = failure_of(code, message)?
+        }
+        _ -> {}
+      }
+    }
+
+    // Named where the server allows it (an ACL may not).
+    ask(conn, ["CLIENT", "SETNAME", conn.cfg.client_name], deadline)?
+
+    // The first real answer: a server that needs a password says so here.
+    let answer = ask(conn, ["INFO", "server"], deadline)?
+    match answer {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+    let info = answer.text() ?? ""
+    for line in info.split("\n") {
+      if line.starts_with("redis_version:") {
+        c.version = line.slice(14, line.len()).trim()
+      }
+    }
+  }
+
+  if conn.cfg.db != 0 {
+    match ask(conn, ["SELECT", "{conn.cfg.db}"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
+  // A cluster replica answers reads only after READONLY.
+  if conn.cfg.readonly {
+    match ask(conn, ["READONLY"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+  c
+}
+
+// One command while logging in, within `deadline`: server errors stay
+// replies.
+private fn ask(conn: Conn, args: List[String], deadline: Int) -> Reply! {
+  conn.link.send(encode(as_bytes(args)))?
+  let got = conn.link.read(empty(), 1, deadline)?
+  got.replies[0]
+}
+
+// How a connection reaches the server.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+  Clustered(box: Channel[Steer])
+
+  // Sends `data`, or fails: the connection is closed, and can't be used.
+  fn send(self, data: Bytes) -> ! {
+    var sent = false
+
+    match self {
+      Plain(c) -> sent = c.write_bytes(data)
+      Secure(c) -> sent = c.write_bytes(data)
+      Pooled(_) -> {}
+      Clustered(_) -> {}
+    }
+
+    if not sent {
+      return Unavailable("redis: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  // Closes the socket.
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+      Clustered(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none)
+  // passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    if deadline > 0 {
+      // At least 1 ms: a deadline just passed still gets its error.
+      let left = if deadline - time.now_ms() > 1 { deadline - time.now_ms() } else { 1 }
+      match self {
+        Plain(c) -> got = c.read_bytes_within(left) catch late {
+          return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+        }
+        Secure(c) -> got = c.read_bytes_within(left) catch late {
+          return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+        }
+        Pooled(_) -> {}
+        Clustered(_) -> {}
+      Clustered(_) -> {}
+      }
+      return got
+    }
+
+    match self {
+      Plain(c) -> got = c.read_bytes()
+      Secure(c) -> got = c.read_bytes()
+      Pooled(_) -> {}
+      Clustered(_) -> {}
+    }
+    got
+  }
+
+  // Reads until `n` whole replies came, starting with the bytes already
+  // in `rest`: the replies, and what came after them.
+  fn read(self, rest: Bytes, n: Int, deadline: Int) -> Got! {
+    var buf = rest
+    var replies: List[Reply] = []
+    var at = 0
+
+    while true {
+      // Every whole reply in what came so far.
+      while replies.len() < n {
+        match parse(buf, at) {
+          some(p) -> {
+            replies.push(p.reply)
+            at = p.next
+          }
+          none -> break
+        }
+      }
+
+      if replies.len() == n {
+        return Got(replies, buf.slice(at, buf.len()))
+      }
+
+      // What was read stays out of the next parse.
+      if at > 0 {
+        buf = buf.slice(at, buf.len())
+        at = 0
+      }
+
+      match self.recv(deadline)? {
+        none -> return Unavailable("redis: the server closed the connection", {"broken": "yes"})
+        some(chunk) -> buf = buf + chunk
+      }
+    }
+  }
+}
+
+// Replies read, and the bytes after them.
+type Got {
+  replies: List[Reply]
+  rest: Bytes
+}
+
+// ================================================================ pub/sub
+
+/*
+  A subscriber, on a connection of its own (a subscribed connection can't
+  run other commands):
+
+    let sub = redis.subscribe(url, ["orders"])
+    while true {
+      let m = sub.receive()
+      print("{m.channel}: {m.payload}")
+    }
+
+  Channel names with `*`, `?` or `[` are patterns (PSUBSCRIBE): "orders:*"
+  gets "orders:montreal" and "orders:laval". If the connection drops, the
+  subscriber connects again and subscribes to everything again, so a
+  restart of Redis is a short gap, not an ended program (messages
+  published during the gap are lost: Redis pub/sub keeps nothing; use a
+  stream for that).
+*/
+fn subscribe(url: String, channels: List[String]) -> Subscriber! {
+  start_subscribe(parse_url(url)?, channels)
+}
+
+private fn start_subscribe(cfg: Config, channels: List[String]) -> Subscriber! {
+  if channels.len() == 0 {
+    return Invalid("redis: subscribe to at least one channel")
+  }
+  let conn = cfg.open()?
+
+  // Each name is confirmed in turn: a refused one (an ACL) fails here.
+  let deadline = time.now_ms() + cfg.connect_timeout
+  // A failed send shows up as the read below failing.
+  send_listen(conn, channels, true) catch unsent {}
+  let got = conn.link.read(empty(), channels.len(), deadline) catch e {
+    conn.link.shut()
+    return e
+  }
+  for r in got.replies {
+    match r {
+      ServerError(code, message) -> {
+        conn.link.shut()
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
+  let messages: Channel[Message] = channel()
+  let control: Channel[SubAsk] = channel()
+  spawn listener(conn, channels, got.rest, messages, control)
+  Subscriber(messages, control, none)
+}
+
+// A message from a channel.
+type Message {
+  channel: String
+  pattern: String          // the pattern it matched, "" for a plain channel
+  payload: String
+}
+
+// A subscription: its messages arrive on a channel, read by a process of
+// its own, as go-redis does.
+type Subscriber {
+  messages: Channel[Message]
+  control: Channel[SubAsk]
+
+  // Sharded channels: the hub placing them on their nodes.
+  hub: Channel[HubAsk]?
+
+  // The next message, waiting as long as it takes. Unavailable once the
+  // subscriber is closed (or lost its connection for good).
+  fn receive(self) -> Message! {
+    match self.messages.receive() {
+      some(m) -> return m
+      none -> return Unavailable("redis: the subscriber is closed")
+    }
+  }
+
+  // The next message, or none after `ms` milliseconds without one (and at
+  // once when the subscriber is closed).
+  fn receive_within(self, ms: Int) -> Message? {
+    self.messages.receive_within(ms)
+  }
+
+  // Subscribes to more channels or patterns.
+  fn listen(self, names: List[String]) {
+    self.tell(Listen(names))
+  }
+
+  // Stops listening to channels or patterns.
+  fn stop_listening(self, names: List[String]) {
+    self.tell(Unlisten(names))
+  }
+
+  // Closes the subscription and its connections.
+  fn close(self) {
+    self.tell(Close)
+  }
+
+  private fn tell(self, ask: SubAsk) {
+    match self.hub {
+      some(h) -> h.send(User(ask))
+      none -> self.control.send(ask)
+    }
+  }
+}
+
+// What a subscriber's process is asked.
+enum SubAsk {
+  Listen(names: List[String])
+  Unlisten(names: List[String])
+  Close
+}
+
+// What a sharded subscription's hub hears: the subscriber's asks, and its
+// node listeners' reports.
+enum HubAsk {
+  User(ask: SubAsk)
+
+  // Channels a node's listener no longer hears (its connection dropped:
+  // `ended`; or the server let them go, `why` saying where they went), for
+  // the hub to place again.
+  Dropped(addr: String, names: List[String], ended: Bool, why: String)
+}
+
+// SUBSCRIBE (or UNSUBSCRIBE) for plain names, PSUBSCRIBE (PUNSUBSCRIBE)
+// for patterns.
+private fn send_listen(conn: Conn, names: List[String], on: Bool) -> ! {
+  var plain: List[String] = []
+  var pats: List[String] = []
+  for n in names {
+    if is_pattern(n) {
+      pats.push(n)
+    } else {
+      plain.push(n)
+    }
+  }
+
+  if plain.len() > 0 {
+    conn.link.send(encode(as_bytes(prefixed([if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" }], plain))))?
+  }
+  if pats.len() > 0 {
+    conn.link.send(encode(as_bytes(prefixed([if on { "PSUBSCRIBE" } else { "PUNSUBSCRIBE" }], pats))))?
+  }
+}
+
+// The subscriber's process: reads messages, does what it's asked between
+// reads, and connects again (subscribing to everything again) when the
+// connection drops.
+private fn listener(first: Conn, names: List[String], rest: Bytes, messages: Channel[Message], control: Channel[SubAsk]) {
+  var conn = first
+  var listening = names
+  var buf = rest
+
+  while true {
+    // What the subscriber asked for, without waiting.
+    var closing = false
+    while true {
+      match control.receive_within(0) {
+        none -> break
+        some(ask) -> {
+          match ask {
+            Listen(more) -> {
+              send_listen(conn, more, true) catch e {}
+              for n in more {
+                listening.push(n)
+              }
+            }
+            Unlisten(gone) -> {
+              send_listen(conn, gone, false) catch e {}
+              listening = without(listening, gone)
+            }
+            Close -> closing = true
+          }
+        }
+      }
+    }
+    if closing {
+      conn.link.shut()
+      messages.close()
+      return
+    }
+
+    // Whatever came, for a short while, so requests are seen soon.
+    var dropped = false
+    match conn.link.recv(time.now_ms() + 100) {
+      ok(got) -> {
+        match got {
+          some(chunk) -> buf = buf + chunk
+          none -> dropped = true
+        }
+      }
+      err(e) -> dropped = (e.fields["timeout"] ?? "") != "yes"
+    }
+
+    if dropped {
+      conn.link.shut()
+      match reconnect(conn.cfg, listening, control) {
+        some(back) -> {
+          conn = back.conn
+          listening = back.names
+          buf = empty()
+          continue
+        }
+        none -> {
+          messages.close()
+          return
+        }
+      }
+    }
+
+    // Every whole reply that came.
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          match as_message(p.reply) {
+            some(m) -> messages.send(m)
+            none -> {}
+          }
+        }
+      }
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+    }
+  }
+}
+
+// A pushed reply as a message: none for anything else (a subscription
+// confirmed, a pong).
+private fn as_message(r: Reply) -> Message? {
+  let xs = r.list()
+  if xs.len() == 0 {
+    return none
+  }
+
+  let kind = xs[0].text() ?? ""
+  if kind == "message" and xs.len() >= 3 {
+    return Message(xs[1].text() ?? "", "", xs[2].text() ?? "")
+  }
+  if kind == "pmessage" and xs.len() >= 4 {
+    return Message(xs[2].text() ?? "", xs[1].text() ?? "", xs[3].text() ?? "")
+  }
+  if kind == "smessage" and xs.len() >= 3 {
+    return Message(xs[1].text() ?? "", "", xs[2].text() ?? "")
+  }
+  none
+}
+
+// Connects again, waiting longer between tries (up to 2 s), as long as it
+// takes, and subscribes again: none only when the subscriber is closed
+// meanwhile. (A failed send shows up as the next read failing, which
+// connects again.)
+private fn reconnect(cfg: Config, names: List[String], control: Channel[SubAsk]) -> Rejoined? {
+  var wait = 100
+  var listening = names
+
+  while true {
+    // Channels asked for meanwhile are kept, not lost.
+    match control.receive_within(wait) {
+      some(ask) -> {
+        match ask {
+          Close -> return none
+          Listen(more) -> {
+            for n in more {
+              listening.push(n)
+            }
+          }
+          Unlisten(gone) -> listening = without(listening, gone)
+          _ -> {}
+        }
+      }
+      none -> {}
+    }
+
+    match cfg.open() {
+      ok(c) -> {
+        send_listen(c, listening, true) catch unsent {}
+        return Rejoined(c, listening)
+      }
+      err(e) -> {}
+    }
+    wait = if wait < 2000 { wait * 2 } else { 2000 }
+  }
+}
+
+type Rejoined {
+  conn: Conn
+  names: List[String]
+}
+
+private fn is_pattern(name: String) -> Bool {
+  name.contains("*") or name.contains("?") or name.contains("[")
+}
+
+private fn without(xs: List[String], gone: List[String]) -> List[String] {
+  var out: List[String] = []
+  for x in xs {
+    var keep = true
+    for g in gone {
+      if g == x {
+        keep = false
+      }
+    }
+    if keep {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// ================================================================ sharded pub/sub
+
+/*
+  Sharded channels (Redis 7): a message reaches only the subscribers of
+  the node holding the channel's slot, so a cluster's traffic is spread
+  between its nodes instead of copied to all of them.
+
+    let sub = redis.subscribe_sharded("redis://localhost:6379", ["orders:{42}"])
+    let sub = cluster.subscribe_sharded(["orders:{42}", "orders:{7}"])
+
+  A hub process places each channel on its node, with a listener per
+  node feeding one mailbox. When a node's connection drops, or the server
+  lets a channel go (its slot moved), the hub places those channels again,
+  waiting longer between tries (up to 2 s).
+*/
+fn subscribe_sharded(url: String, channels: List[String]) -> Subscriber! {
+  start_sharded(parse_url(url)?, none, channels)
+}
+
+private fn start_sharded(cfg: Config, box: Channel[Steer]?, channels: List[String]) -> Subscriber! {
+  if channels.len() == 0 {
+    return Invalid("redis: subscribe to at least one channel")
+  }
+  let messages: Channel[Message] = channel()
+  let hub: Channel[HubAsk] = channel()
+
+  // Placed now, so a refusal (an ACL, a server older than Redis 7) shows
+  // here; a slot moving meanwhile is followed, a few times.
+  var p = Placing({}, {}, channels, none)
+  var tries = 0
+  while p.left.len() > 0 {
+    match p.failure {
+      some(e) -> {
+        close_shards(p.owners)
+        return e
+      }
+      none -> {}
+    }
+    if tries == 5 {
+      close_shards(p.owners)
+      return Unavailable("redis: the channels kept moving between nodes: {p.left.join(", ")}")
+    }
+    p = place(cfg, box, p.left, p.owners, p.placed, messages, hub)
+    tries += 1
+  }
+
+  spawn sharded_hub(cfg, box, p.owners, p.placed, messages, hub)
+  Subscriber(messages, channel(), hub)
+}
+
+// Where channels are: each node's listener, and each channel's node.
+type Placing {
+  owners: Map[String, Channel[SubAsk]]
+  placed: Map[String, String]
+
+  // Not placed yet, and why (a failure; none when they only moved).
+  left: List[String]
+  failure: Error?
+}
+
+// A channel's node: its address and how to connect to it.
+type Shard {
+  addr: String
+  cfg: Config
+}
+
+// A node's connection after SSUBSCRIBE: none when every channel moved.
+type Opened {
+  conn: Conn?
+  rest: Bytes
+  moved: List[String]
+  why: String
+}
+
+private fn resolve(cfg: Config, box: Channel[Steer]?, name: String) -> Shard! {
+  match box {
+    none -> Shard("{cfg.host}:{cfg.port}", cfg)
+    some(b) -> {
+      let r = steer_ask(b, Slot(hash_slot(name.to_bytes()), true, channel()))?
+      Shard("{r.node.cfg.host}:{r.node.cfg.port}", r.node.cfg)
+    }
+  }
+}
+
+// Places channels on their nodes: on a node's listener when there is
+// one, else on a new connection, confirmed.
+private fn place(cfg: Config, box: Channel[Steer]?, names: List[String], owners: Map[String, Channel[SubAsk]], placed: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) -> Placing {
+  var p = Placing(owners, placed, [], none)
+
+  // Grouped by node.
+  var order: List[String] = []
+  var groups: Map[String, List[String]] = {}
+  var cfgs: Map[String, Config] = {}
+  for n in names {
+    let s = resolve(cfg, box, n) catch e {
+      p.left.push(n)
+      p.failure = e
+      continue
+    }
+    if not groups.has(s.addr) {
+      order.push(s.addr)
+      cfgs[s.addr] = s.cfg
+    }
+    var g = groups[s.addr] ?? []
+    g.push(n)
+    groups[s.addr] = g
+  }
+
+  for addr in order {
+    let g = groups[addr] ?? []
+
+    match p.owners[addr] {
+      some(own) -> {
+        own.send(Listen(g))
+        for n in g {
+          p.placed[n] = addr
+        }
+        continue
+      }
+      none -> {}
+    }
+
+    let opened = open_shard(cfgs[addr] ?? cfg, g) catch e {
+      for n in g {
+        p.left.push(n)
+      }
+      p.failure = e
+      continue
+    }
+    tell_moved(box, opened.why)
+    for n in opened.moved {
+      p.left.push(n)
+    }
+
+    match opened.conn {
+      some(c) -> {
+        let mine = without(g, opened.moved)
+        let own: Channel[SubAsk] = channel()
+        spawn shard_listener(c, mine, opened.rest, messages, own, hub, addr)
+        p.owners[addr] = own
+        for n in mine {
+          p.placed[n] = addr
+        }
+      }
+      none -> {}
+    }
+  }
+  p
+}
+
+// A new connection to a node, SSUBSCRIBE for each channel (one by one: in
+// a cluster, one SSUBSCRIBE takes channels of one slot only), and each
+// answer read.
+private fn open_shard(cfg: Config, names: List[String]) -> Opened! {
+  let conn = cfg.open()?
+  let deadline = time.now_ms() + cfg.connect_timeout
+  for n in names {
+    // A failed send shows up as the read below failing.
+    send_shard(conn, "SSUBSCRIBE", n) catch unsent {}
+  }
+  let got = conn.link.read(empty(), names.len(), deadline) catch e {
+    conn.link.shut()
+    return e
+  }
+
+  var moved: List[String] = []
+  var why = ""
+  for i in 0..names.len() {
+    match got.replies[i] {
+      ServerError(code, message) -> {
+        if code != "MOVED" {
+          conn.link.shut()
+          let _ = failure_of(code, message)?
+        }
+        moved.push(names[i])
+        why = "{code} {message}"
+      }
+      _ -> {}
+    }
+  }
+  if moved.len() == names.len() {
+    conn.link.shut()
+    return Opened(none, empty(), moved, why)
+  }
+  Opened(conn, got.rest, moved, why)
+}
+
+private fn send_shard(conn: Conn, verb: String, name: String) -> ! {
+  conn.link.send(encode(as_bytes([verb, name])))?
+}
+
+// A MOVED answer ("MOVED 3999 10.0.0.2:6379") tells the cluster's process.
+private fn tell_moved(box: Channel[Steer]?, why: String) {
+  if why == "" {
+    return
+  }
+  match box {
+    some(b) -> {
+      let sp = why.find(" ") ?? 0
+      match redirect_of(ServerError(why.slice(0, sp), why.slice(sp + 1, why.len()))) {
+        some(rd) -> b.send(Moved(rd.slot, rd.addr))
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+}
+
+private fn close_shards(owners: Map[String, Channel[SubAsk]]) {
+  for addr in owners.keys() {
+    match owners[addr] {
+      some(own) -> own.send(Close)
+      none -> {}
+    }
+  }
+}
+
+// The hub: the subscriber's asks, and the channels its listeners lost,
+// placed again.
+private fn sharded_hub(cfg: Config, box: Channel[Steer]?, first_owners: Map[String, Channel[SubAsk]], first_where: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) {
+  var owners = first_owners
+  var placed = first_where
+  var waiting: List[String] = []
+  var wait = 100
+
+  while true {
+    var got: HubAsk? = none
+    if waiting.len() > 0 {
+      got = hub.receive_within(wait)
+    } else {
+      got = hub.receive()
+    }
+
+    match got {
+      none -> {}
+      some(ask) -> {
+        match ask {
+          User(a) -> {
+            match a {
+              Listen(more) -> {
+                for n in more {
+                  waiting.push(n)
+                }
+              }
+              Unlisten(gone) -> {
+                waiting = without(waiting, gone)
+                for n in gone {
+                  match placed[n] {
+                    some(addr) -> {
+                      match owners[addr] {
+                        some(own) -> own.send(Unlisten([n]))
+                        none -> {}
+                      }
+                      placed.remove(n)
+                    }
+                    none -> {}
+                  }
+                }
+              }
+              Close -> {
+                close_shards(owners)
+                messages.close()
+                return
+              }
+            }
+          }
+
+          Dropped(addr, names, ended, why) -> {
+            tell_moved(box, why)
+
+            // A node's listener gone: everything placed on it, even what
+            // was sent to it after it went, is placed again.
+            var lost = names
+            if ended {
+              owners.remove(addr)
+              lost = placed_on(placed, addr)
+            }
+            for n in lost {
+              if placed.has(n) {
+                placed.remove(n)
+                waiting.push(n)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if waiting.len() > 0 {
+      let p = place(cfg, box, waiting, owners, placed, messages, hub)
+      owners = p.owners
+      placed = p.placed
+      waiting = p.left
+      wait = if waiting.len() == 0 { 100 } else if wait < 2000 { wait * 2 } else { 2000 }
+    }
+  }
+}
+
+// One node's listener: its messages into the shared mailbox, and what it
+// can no longer hear back to the hub.
+private fn shard_listener(first: Conn, names: List[String], rest: Bytes, messages: Channel[Message], own: Channel[SubAsk], hub: Channel[HubAsk], addr: String) {
+  let conn = first
+  var listening = names
+  var buf = rest
+
+  // Channels whose SSUBSCRIBE answer hasn't come yet, in order.
+  var pending: List[String] = []
+
+  while true {
+    // What the hub asked for, without waiting.
+    while true {
+      match own.receive_within(0) {
+        none -> break
+        some(ask) -> {
+          match ask {
+            Listen(more) -> {
+              for n in more {
+                send_shard(conn, "SSUBSCRIBE", n) catch e {}
+                pending.push(n)
+                listening.push(n)
+              }
+            }
+            Unlisten(gone) -> {
+              listening = without(listening, gone)
+              for n in gone {
+                send_shard(conn, "SUNSUBSCRIBE", n) catch e {}
+              }
+            }
+            Close -> {
+              conn.link.shut()
+              return
+            }
+          }
+        }
+      }
+    }
+
+    // Whatever came, for a short while, so asks are seen soon.
+    var dropped = false
+    match conn.link.recv(time.now_ms() + 100) {
+      ok(got) -> {
+        match got {
+          some(chunk) -> buf = buf + chunk
+          none -> dropped = true
+        }
+      }
+      err(e) -> dropped = (e.fields["timeout"] ?? "") != "yes"
+    }
+
+    if dropped {
+      conn.link.shut()
+      hub.send(Dropped(addr, listening, true, ""))
+      return
+    }
+
+    // Every whole reply that came.
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          match p.reply {
+            // An SSUBSCRIBE refused (its slot moved meanwhile).
+            ServerError(code, message) -> {
+              if pending.len() > 0 {
+                let n = pending[0]
+                pending = without_first(pending)
+                listening = without(listening, [n])
+                hub.send(Dropped(addr, [n], false, "{code} {message}"))
+              }
+            }
+            _ -> {
+              let xs = p.reply.list()
+              let kind = if xs.len() > 1 { xs[0].text() ?? "" } else { "" }
+              if kind == "ssubscribe" {
+                pending = without_first(pending)
+              } else if kind == "sunsubscribe" {
+                // Not asked for: the server let it go (its slot moved).
+                let n = xs[1].text() ?? ""
+                if has_text(listening, n) {
+                  listening = without(listening, [n])
+                  hub.send(Dropped(addr, [n], false, ""))
+                }
+              } else {
+                match as_message(p.reply) {
+                  some(m) -> messages.send(m)
+                  none -> {}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+    }
+  }
+}
+
+private fn placed_on(placed: Map[String, String], addr: String) -> List[String] {
+  var out: List[String] = []
+  for n in placed.keys() {
+    if (placed[n] ?? "") == addr {
+      out.push(n)
+    }
+  }
+  out
+}
+
+private fn without_first(xs: List[String]) -> List[String] {
+  var out: List[String] = []
+  for i in 1..xs.len() {
+    out.push(xs[i])
+  }
+  out
+}
+
+// ================================================================ the pool
+
+/*
+  A pool: up to `size` connections to `url`, shared by every process. It's
+  a Conn, so the code is the same with or without one:
+
+    let r = redis.pool(url, 10)
+    spawn handle(r, request)          // each process uses it as usual
+
+  Each call borrows a connection and gives it back when done; a process
+  waits while all are busy. One that comes back broken (a timeout, a
+  closed socket, READONLY after a failover) is closed and replaced, and
+  one held by a process that crashes is closed, so no connection is ever
+  lost. With a sentinel address the new ones go to the current master.
+
+  One connection opens at once, so a wrong address fails here; the others
+  open when they're needed.
+*/
+fn pool(url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = parse_url(url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, first.cfg, size, first)
+
+  Conn(Pooled(box), first.cfg, first.version, first.protocol, -1, none)
+}
+
+// What the pool's process is asked.
+enum Ask {
+  // A process wants a connection: send it to `reply`. `who` is watched, so
+  // a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process)
+
+  // Connection `id` comes back; `healthy` when it can be lent again.
+  Give(id: Int, healthy: Bool)
+
+  // The process that had connection `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// A process waiting for a connection.
+type Waiter {
+  reply: Channel[Conn!]
+  who: Process
+}
+
+// The pool's process: owns every connection, and lends them one at a time.
+private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  var idle: Map[Int, Conn] = {0: first}
+  var lent: Map[Int, Conn] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var count = 1
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Unavailable("redis: the pool is closed"))
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+
+      Give(id, healthy) -> {
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            if healthy and not closed {
+              idle[id] = c
+            } else {
+              c.link.shut()
+              count -= 1
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Lost(id) -> {
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            c.link.shut()
+            count -= 1
+          }
+          none -> {}
+        }
+      }
+
+      Shut -> {
+        closed = true
+
+        for c in idle.values() {
+          c.link.shut()
+        }
+        idle = {}
+
+        for w in waiting.values() {
+          w.reply.send(Unavailable("redis: the pool is closed"))
+        }
+        waiting = {}
+      }
+    }
+
+    // Serve whoever waits, oldest first, while a connection is idle or
+    // there's room to open one.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? Waiter(channel(), process.current())
+
+      if w.who.ended() {
+        waiting.remove(wid)
+        continue
+      }
+
+      var conn: Conn? = none
+
+      if idle.len() > 0 {
+        let oldest = idle.keys()[0]
+        conn = idle[oldest]
+        idle.remove(oldest)
+
+      } else if count < size {
+        match cfg.open() {
+          ok(c) -> {
+            conn = c
+            count += 1
+          }
+          err(e) -> {
+            waiting.remove(wid)
+            w.reply.send(e)
+            continue
+          }
+        }
+      }
+
+      match conn {
+        none -> break
+        some(c) -> {
+          waiting.remove(wid)
+          serial += 1
+
+          var lend = c
+          lend.lent = serial
+
+          lent[serial] = c
+          guards[serial] = spawn guard(w.who, serial, box)
+          w.reply.send(lend)
+        }
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding the connection.
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+// Asks the pool for a connection, and waits for it.
+private fn borrow(box: Channel[Ask]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Take(reply, process.current()))
+  // The pool always answers (it never closes its mailbox).
+  reply.receive() ?? Unavailable("redis: the pool is closed")
+}
+
+// ================================================================ sentinel
+
+/*
+  Connects to the master that Redis Sentinel names, and to the new one
+  after a failover:
+
+    let r = redis.sentinel(["sentinel-1:26379", "sentinel-2:26379"], "shop", "redis://:secret@/0")
+
+  `url` gives the master's login, database and settings (its host is left
+  out: the sentinels say where the master is). `sentinel_password=` (and
+  `sentinel_user=`) in it log in to the sentinels themselves. For a pool
+  that follows failovers, `redis.sentinel_pool(...)`.
+*/
+fn sentinel(sentinels: List[String], master: String, url: String) -> Conn! {
+  sentinel_config(sentinels, master, url)?.open()
+}
+
+// A pool of connections to the master the sentinels name: connections
+// broken by a failover are replaced by ones to the new master.
+fn sentinel_pool(sentinels: List[String], master: String, url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = sentinel_config(sentinels, master, url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, cfg, size, first)
+
+  Conn(Pooled(box), first.cfg, first.version, first.protocol, -1, none)
+}
+
+private fn sentinel_config(sentinels: List[String], master: String, url: String) -> Config! {
+  if master == "" {
+    return Invalid("redis: a sentinel connection needs the master's name")
+  }
+  if sentinels.len() == 0 {
+    return Invalid("redis: a sentinel connection needs at least one sentinel")
+  }
+
+  var cfg = parse_url(url)?
+  cfg.sentinels = sentinels
+  cfg.master = master
+  cfg
+}
+
+// ================================================================ cluster
+
+/*
+  A connection to a Redis Cluster. `urls`: some of its nodes (one is
+  enough; more in case one is down), with the login and settings every
+  node shares. `size`: connections kept per node.
+
+    let r = redis.cluster(["redis://:secret@10.0.0.1:6379", "redis://:secret@10.0.0.2:6379"], 10)?
+    r.set("user:42", "Ana")?
+
+  It works as any connection: each command goes to the master holding its
+  key's hash slot, and follows the cluster when slots move (MOVED and ASK
+  answers), retrying a slot being moved (TRYAGAIN). A pipeline is split
+  between the nodes and its replies come back in order. A transaction,
+  `watch` and a script run on one node: their keys must share a hash slot,
+  which a tag in braces ensures: "cart:\{42\}:items" and "cart:\{42\}:total"
+  share the slot of "42".
+  `scan`, `dbsize`, `flushdb` and `load` cover every master; `masters`
+  gives them for anything else. Commands without a key (PING, INFO,
+  PUBLISH) go to one master. For pub/sub, `redis.subscribe` to any node:
+  the cluster passes messages between them.
+*/
+fn cluster(urls: List[String], size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+  if urls.len() == 0 {
+    return Invalid("redis: a cluster connection needs at least one node")
+  }
+
+  // The first node that answers tells where every slot is.
+  var last = ""
+  for url in urls {
+    let cfg = parse_url(url)?
+    let first = cfg.open() catch e {
+      last = e.message
+      continue
+    }
+    let map = slot_map(first) catch e {
+      first.close()
+      last = e.message
+      continue
+    }
+    let keys = key_table(first) catch e {
+      first.close()
+      last = e.message
+      continue
+    }
+    first.close()
+
+    let box: Channel[Steer] = channel()
+    spawn steer(box, first.cfg, size, map, keys)
+    return Conn(Clustered(box), first.cfg, first.version, first.protocol, -1, none)
+  }
+  Unavailable("redis: no node of the cluster answered: {last}")
+}
+
+// What the cluster's process is asked.
+enum Steer {
+  // The master for a command (its arguments): the pool to it, and the
+  // key's slot (-1: no key; -2: the key's place depends on the arguments,
+  // ask the node with COMMAND GETKEYS).
+  // With `primary`, always the master; without, a read-only command may
+  // go to one of its replicas (read_from_replicas=yes).
+  Route(args: List[Bytes], primary: Bool, reply: Channel[Routed!])
+
+  // The master for a slot.
+  Slot(slot: Int, primary: Bool, reply: Channel[Routed!])
+
+  // The node at an address ("10.0.0.3:6379"), after a redirect.
+  At(addr: String, reply: Channel[Routed!])
+
+  // Every master.
+  Masters(reply: Channel[List[Conn]!])
+
+  // A MOVED answer: `slot` is at `addr` now (and the map is read again).
+  Moved(slot: Int, addr: String)
+
+  // Close everything.
+  Leave
+}
+
+type Routed {
+  node: Conn
+  slot: Int
+
+  // A read-only command (it may go to a replica).
+  read: Bool
+}
+
+// Where each slot is: its master's address ("" for none), and each
+// master's replicas.
+type SlotMap {
+  slots: List[String]
+  replicas: Map[String, List[String]]
+}
+
+// Where each command's first key is: COMMAND's answer, by name ("get",
+// "xgroup|create").
+type KeyTable {
+  first: Map[String, Int]
+  movable: Map[String, Bool]
+  readonly: Map[String, Bool]
+}
+
+// The cluster's process: the slot map, a pool per node, and the key table.
+private fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap, keys: KeyTable) {
+  var map = first_map.slots
+  var replicas = first_map.replicas
+  var turn = 0
+  var nodes: Map[String, Conn] = {}
+  var refreshed = time.now_ms()
+  var closed = false
+
+  while true {
+    let ask = box.receive() ?? Leave
+
+    // Closed: every ask hears so (the mailbox stays open, as the pool's
+    // does: a send to a closed channel would stop the sender).
+    if closed {
+      match reply_of(ask) {
+        some(r) -> r.send(Unavailable("redis: the cluster connection is closed"))
+        none -> {
+          match ask {
+            Masters(r) -> r.send(Unavailable("redis: the cluster connection is closed"))
+            _ -> {}
+          }
+        }
+      }
+      continue
+    }
+
+    // The asks answered with one node.
+    var addr = ""
+    var slot = -1
+    var read = false
+    var primary = true
+    var reply: Channel[Routed!]? = none
+
+    match ask {
+      Route(args, p, r) -> {
+        let at = key_index(args, keys)
+        slot = if at >= 0 { hash_slot(args[at]) } else { at }
+        addr = if at >= 0 { map[slot] } else { any_master(map) }
+        read = keys.readonly[command_key(args, keys)] ?? false
+        primary = p
+        reply = r
+      }
+
+      Slot(s, p, r) -> {
+        slot = s
+        addr = map[s]
+        read = not p
+        primary = p
+        reply = r
+      }
+
+      At(a, r) -> {
+        addr = a
+        reply = r
+      }
+
+      Masters(r) -> {
+        var out: List[Conn] = []
+        var failed: Error? = none
+        for a in distinct(map) {
+          match node_at(nodes, cfg, size, a) {
+            ok(c) -> {
+              nodes[a] = c
+              out.push(c)
+            }
+            err(e) -> failed = e
+          }
+        }
+        match failed {
+          some(e) -> r.send(e)
+          none -> r.send(out)
+        }
+      }
+
+      Moved(s, a) -> {
+        map[s] = a
+
+        // The whole map again, at most twice a second (a resharding sends
+        // many MOVED at once).
+        if time.now_ms() - refreshed > 500 {
+          refreshed = time.now_ms()
+          match fresh_map(cfg, a) {
+            ok(fresh) -> {
+              map = fresh.slots
+              replicas = fresh.replicas
+            }
+            err(e) -> {}
+          }
+        }
+      }
+
+      Leave -> {
+        for a in nodes.keys() {
+          match nodes[a] {
+            some(c) -> c.close()
+            none -> {}
+          }
+        }
+        nodes = {}
+        closed = true
+      }
+    }
+
+    match reply {
+      none -> {}
+      some(r) -> {
+        if addr == "" {
+          let which = if slot >= 0 { "slot {slot}" } else { "any slot" }
+          r.send(Unavailable("redis: no node of the cluster serves {which}", {"code": "CLUSTERDOWN"}))
+          continue
+        }
+        // A read, when reads may go to replicas: the next replica in
+        // turn, or the master when none answers.
+        if read and not primary and cfg.replicas and slot != -2 {
+          let mine = replicas[addr] ?? []
+          var sent = false
+          for k in 0..mine.len() {
+            let at = mine[(turn + k) % mine.len()]
+            var rc = cfg
+            rc.readonly = true
+            match node_at(nodes, rc, size, at) {
+              ok(c) -> {
+                nodes[at] = c
+                r.send(Routed(c, slot, read))
+                sent = true
+                break
+              }
+              err(e) -> {}
+            }
+          }
+          turn += 1
+          if sent {
+            continue
+          }
+        }
+
+        match node_at(nodes, cfg, size, addr) {
+          ok(c) -> {
+            nodes[addr] = c
+            r.send(Routed(c, slot, read))
+          }
+          err(e) -> r.send(e)
+        }
+      }
+    }
+  }
+}
+
+// The pool to the node at `addr`: the one in `nodes`, or a new one.
+private fn node_at(nodes: Map[String, Conn], cfg: Config, size: Int, addr: String) -> Conn! {
+  match nodes[addr] {
+    some(c) -> return c
+    none -> {}
+  }
+
+  let hp = host_port(addr, 6379)?
+  var c = cfg
+  c.host = hp.host
+  c.port = hp.port
+  let first = c.open()?
+
+  let pbox: Channel[Ask] = channel()
+  spawn keep(pbox, first.cfg, size, first)
+  Conn(Pooled(pbox), first.cfg, first.version, first.protocol, -1, none)
+}
+
+private fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+private fn any_master(map: List[String]) -> String {
+  for addr in map {
+    if addr != "" {
+      return addr
+    }
+  }
+  ""
+}
+
+private fn distinct(map: List[String]) -> List[String] {
+  var seen: Map[String, Bool] = {}
+  var out: List[String] = []
+  for addr in map {
+    if addr != "" and not (seen[addr] ?? false) {
+      seen[addr] = true
+      out.push(addr)
+    }
+  }
+  out
+}
+
+// Where every slot is, from CLUSTER SLOTS: 16384 addresses ("" for a slot
+// no node serves).
+private fn slot_map(c: Conn) -> SlotMap! {
+  let r = c.do(["CLUSTER", "SLOTS"])?
+  var map: List[String] = []
+  for i in 0..16384 {
+    map.push("")
+  }
+  var replicas: Map[String, List[String]] = {}
+
+  for range in r.list() {
+    let xs = range.list()
+    if xs.len() < 3 {
+      continue
+    }
+    let from = xs[0].int() ?? 0
+    let to = xs[1].int() ?? -1
+    let master = xs[2].list()
+    if master.len() < 2 {
+      continue
+    }
+    let addr = node_addr(c, master)
+    for slot in from..to + 1 {
+      if slot >= 0 and slot < 16384 {
+        map[slot] = addr
+      }
+    }
+
+    // The replicas come after the master.
+    var mine = replicas[addr] ?? []
+    for i in 3..xs.len() {
+      let replica = xs[i].list()
+      if replica.len() >= 2 {
+        let at = node_addr(c, replica)
+        if not has_text(mine, at) {
+          mine.push(at)
+        }
+      }
+    }
+    replicas[addr] = mine
+  }
+  SlotMap(map, replicas)
+}
+
+// A node's address from CLUSTER SLOTS ([host, port, ...]); an empty host
+// is the node we asked.
+private fn node_addr(c: Conn, node: List[Reply]) -> String {
+  let host = node[0].text() ?? ""
+  "{if host == "" { c.cfg.host } else { host }}:{node[1].int() ?? 6379}"
+}
+
+// Every command's first key position, from COMMAND (subcommands too, as
+// "xgroup|create", on Redis 7).
+private fn key_table(c: Conn) -> KeyTable! {
+  var t = KeyTable({}, {}, {})
+  var todo = c.do(["COMMAND"])?.list()
+
+  while todo.len() > 0 {
+    var next: List[Reply] = []
+    for entry in todo {
+      let xs = entry.list()
+      if xs.len() < 6 {
+        continue
+      }
+      let name = (xs[0].text() ?? "").lower()
+      t.first[name] = xs[3].int() ?? 0
+      for f in xs[2].list() {
+        let flag = f.text() ?? ""
+        if flag == "movablekeys" {
+          t.movable[name] = true
+        }
+        if flag == "readonly" {
+          t.readonly[name] = true
+        }
+      }
+      if xs.len() > 9 {
+        for sub in xs[9].list() {
+          next.push(sub)
+        }
+      }
+    }
+    todo = next
+  }
+  t
+}
+
+// The index of a command's first key: -1 for none, -2 when only the server
+// can say (COMMAND GETKEYS).
+private fn key_index(args: List[Bytes], t: KeyTable) -> Int {
+  if args.len() < 2 {
+    return -1
+  }
+  let name = (args[0].to_string() ?? "").lower()
+
+  // Scripts and functions: the key count comes first.
+  if name == "eval" or name == "evalsha" or name == "eval_ro" or name == "evalsha_ro" or name == "fcall" or name == "fcall_ro" {
+    let n = (args[2].to_string() ?? "0").to_int() ?? 0
+    return if n > 0 and args.len() > 3 { 3 } else { -1 }
+  }
+
+  let key = command_key(args, t)
+  let at = t.first[key] ?? 0
+  if at > 0 and at < args.len() {
+    return at
+  }
+  if t.movable[key] ?? false {
+    return -2
+  }
+  -1
+}
+
+// A command's name in the key table: "object|encoding" for a subcommand
+// the table lists, else "get".
+private fn command_key(args: List[Bytes], t: KeyTable) -> String {
+  let name = (args[0].to_string() ?? "").lower()
+  if args.len() > 1 {
+    let sub = "{name}|{(args[1].to_string() ?? "").lower()}"
+    if t.first.has(sub) {
+      return sub
+    }
+  }
+  name
+}
+
+// The hash slot of a key: CRC16 (XMODEM) of the key, or of its {tag} when
+// it has one, modulo 16384.
+private fn hash_slot(key: Bytes) -> Int {
+  var from = 0
+  var to = key.len()
+  match key.find("\{".to_bytes()) {
+    some(open) -> {
+      match key.slice(open + 1, key.len()).find("\}".to_bytes()) {
+        some(close) -> {
+          if close > 0 {
+            from = open + 1
+            to = open + 1 + close
+          }
+        }
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+
+  var crc = 0
+  for i in from..to {
+    crc = crc ^ (key.byte(i) << 8)
+    for bit in 0..8 {
+      crc = if (crc & 32768) != 0 { ((crc << 1) ^ 4129) & 65535 } else { (crc << 1) & 65535 }
+    }
+  }
+  crc % 16384
+}
+
+// The node for one command.
+private fn routed(box: Channel[Steer], args: List[Bytes], primary: Bool) -> Routed! {
+  let r = steer_ask(box, Route(args, primary, channel()))?
+
+  // The server says where the key is.
+  if r.slot == -2 {
+    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)?[0].list()
+    if keys.len() > 0 {
+      let read = not primary and r.read
+      return steer_ask(box, Slot(hash_slot(keys[0].bytes() ?? empty()), not read, channel()))
+    }
+  }
+  r
+}
+
+// Asks the cluster's process for a node, and waits for its answer (it
+// always answers).
+private fn steer_ask(box: Channel[Steer], ask: Steer) -> Routed! {
+  let reply = reply_of(ask) ?? channel()
+  box.send(ask)
+  reply.receive() ?? Unavailable("redis: the cluster connection is closed")
+}
+
+// Every master, from the cluster's process.
+private fn masters_of(box: Channel[Steer]) -> List[Conn]! {
+  let reply: Channel[List[Conn]!] = channel()
+  box.send(Masters(reply))
+  reply.receive() ?? Unavailable("redis: the cluster connection is closed")
+}
+
+// Where an ask for one node wants its answer.
+private fn reply_of(ask: Steer) -> Channel[Routed!]? {
+  match ask {
+    Route(_, _, r) -> r
+    Slot(_, _, r) -> r
+    At(_, r) -> r
+    _ -> none
+  }
+}
+
+// The slot map, read again from the node at `addr` (on a connection of
+// its own, closed after).
+private fn fresh_map(cfg: Config, addr: String) -> SlotMap! {
+  let hp = host_port(addr, 6379)?
+  var c = cfg
+  c.host = hp.host
+  c.port = hp.port
+  let conn = c.open()?
+  let map = slot_map(conn) catch e {
+    conn.close()
+    return e
+  }
+  conn.close()
+  map
+}
+
+private fn prefixed_bytes(start: List[Bytes], rest: List[Bytes]) -> List[Bytes] {
+  var out = start
+  for r in rest {
+    out.push(r)
+  }
+  out
+}
+
+// A redirect in a reply: MOVED or ASK, its slot and address.
+type Redirect {
+  ask: Bool
+  slot: Int
+  addr: String
+}
+
+private fn redirect_of(r: Reply) -> Redirect? {
+  match r {
+    ServerError(code, message) -> {
+      if code != "MOVED" and code != "ASK" {
+        return none
+      }
+      let parts = message.split(" ")
+      if parts.len() < 2 {
+        return none
+      }
+      Redirect(code == "ASK", parts[0].to_int() ?? 0, parts[1])
+    }
+    _ -> none
+  }
+}
+
+private fn is_tryagain(r: Reply) -> Bool {
+  match r {
+    ServerError(code, _) -> code == "TRYAGAIN"
+    _ -> false
+  }
+}
+
+// ================================================================ the wire
+
+// A reply parsed, and where the next one starts.
+type Parsed {
+  reply: Reply
+  next: Int
+}
+
+// A command as RESP: an array of bulk strings.
+//   *3\r\n$3\r\nSET\r\n$4\r\ncity\r\n$8\r\nMontreal\r\n
+private fn encode(args: List[Bytes]) -> Bytes {
+  var out = "*{args.len()}\r\n".to_bytes()
+  for a in args {
+    out = out + "${a.len()}\r\n".to_bytes() + a + crlf()
+  }
+  out
+}
+
+private fn crlf() -> Bytes {
+  "\r\n".to_bytes()
+}
+
+private fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+// The reply that starts at `at`, or none when it hasn't all come yet.
+private fn parse(b: Bytes, at: Int) -> Parsed? {
+  if at >= b.len() {
+    return none
+  }
+
+  let kind = b.byte(at)
+  let line = line_end(b, at + 1) ?? -1
+  if line < 0 {
+    return none
+  }
+  let head = b.slice(at + 1, line).to_string() ?? ""
+  let after = line + 2
+
+  match kind {
+    // + simple string
+    43 -> Parsed(Status(head), after)
+
+    // - error: "WRONGTYPE Operation against ..."
+    45 -> Parsed(error_reply(head), after)
+
+    // : integer
+    58 -> Parsed(Integer(head.to_int() ?? 0), after)
+
+    // $ bulk string, = verbatim string ("txt:..."), ! bulk error
+    36 -> bulk(b, head, after, 36)
+    61 -> bulk(b, head, after, 61)
+    33 -> bulk(b, head, after, 33)
+
+    // _ null
+    95 -> Parsed(Nil, after)
+
+    // , double
+    44 -> Parsed(Double(float_of(head) ?? 0.0), after)
+
+    // # boolean
+    35 -> Parsed(Boolean(head == "t"), after)
+
+    // ( big number
+    40 -> Parsed(Big(head), after)
+
+    // * array, ~ set, > push: n items. % map: n pairs.
+    42 -> aggregate(b, head, after, 42)
+    126 -> aggregate(b, head, after, 126)
+    62 -> aggregate(b, head, after, 62)
+    37 -> aggregate(b, head, after, 37)
+
+    // | attributes: a map of extra information, then the real reply.
+    124 -> {
+      match aggregate(b, head, after, 37) {
+        some(attrs) -> parse(b, attrs.next)
+        none -> none
+      }
+    }
+
+    _ -> Parsed(ServerError("PROTOCOL", "redis: the server sent something that isn't RESP (byte {kind})"), b.len())
+  }
+}
+
+// Where the line starting at `from` ends (its \r), or none if it hasn't.
+private fn line_end(b: Bytes, from: Int) -> Int? {
+  var i = from
+  let n = b.len()
+  while i + 1 < n {
+    if b.byte(i) == 13 and b.byte(i + 1) == 10 {
+      return i
+    }
+    i += 1
+  }
+  none
+}
+
+private fn error_reply(text: String) -> Reply {
+  match text.find(" ") {
+    some(sp) -> ServerError(text.slice(0, sp), text.slice(sp + 1, text.len()))
+    none -> ServerError(text, text)
+  }
+}
+
+private fn bulk(b: Bytes, head: String, after: Int, kind: Int) -> Parsed? {
+  let n = head.to_int() ?? -1
+  if n < 0 {
+    return Parsed(Nil, after)
+  }
+  if after + n + 2 > b.len() {
+    return none
+  }
+
+  var data = b.slice(after, after + n)
+  let next = after + n + 2
+
+  // A verbatim string starts with its format: "txt:" or "mkd:".
+  if kind == 61 and n >= 4 {
+    data = data.slice(4, n)
+  }
+  if kind == 33 {
+    return Parsed(error_reply(data.to_string() ?? "ERR"), next)
+  }
+  Parsed(Bulk(data), next)
+}
+
+private fn aggregate(b: Bytes, head: String, after: Int, kind: Int) -> Parsed? {
+  let n = head.to_int() ?? -1
+  if n < 0 {
+    return Parsed(Nil, after)
+  }
+
+  let count = if kind == 37 { n * 2 } else { n }
+  var items: List[Reply] = []
+  var at = after
+
+  for i in 0..count {
+    match parse(b, at) {
+      some(p) -> {
+        items.push(p.reply)
+        at = p.next
+      }
+      none -> return none
+    }
+  }
+
+  let r = match kind {
+    126 -> Members(items)
+    62 -> Pushed(items)
+    37 -> Pairs(items)
+    _ -> Items(items)
+  }
+  Parsed(r, at)
+}
+
+// ================================================================ addresses
+
+// A host and port.
+type HostPort {
+  host: String
+  port: Int
+}
+
+// "host:port", "host", or "[::1]:6379".
+private fn host_port(addr: String, default_port: Int) -> HostPort! {
+  if addr.starts_with("[") {
+    match addr.find("]") {
+      some(close) -> {
+        let host = addr.slice(1, close)
+        let rest = addr.slice(close + 1, addr.len())
+        if rest == "" {
+          return HostPort(host, default_port)
+        }
+        if not rest.starts_with(":") {
+          return Invalid("redis: \"{addr}\" isn't host:port")
+        }
+        let port = rest.slice(1, rest.len()).to_int() ?? -1
+        if port < 1 or port > 65535 {
+          return Invalid("redis: \"{addr}\" has no valid port")
+        }
+        return HostPort(host, port)
+      }
+      none -> return Invalid("redis: \"{addr}\" isn't host:port")
+    }
+  }
+
+  match addr.find(":") {
+    none -> HostPort(addr, default_port)
+    some(c) -> {
+      let port = addr.slice(c + 1, addr.len()).to_int() ?? -1
+      if port < 1 or port > 65535 {
+        return Invalid("redis: \"{addr}\" has no valid port")
+      }
+      HostPort(addr.slice(0, c), port)
+    }
+  }
+}
+
+// redis://user:password@host:port/db?setting=value&...
+private fn parse_url(url: String) -> Config! {
+  var cfg = Config("localhost", 6379, "", "", 0, false, "", "", "", 10000, 0, "binx", 3, [], "", "", "", false, false)
+  var rest = url
+
+  if rest.starts_with("redis://") {
+    rest = rest.slice(8, rest.len())
+  } else if rest.starts_with("rediss://") {
+    rest = rest.slice(9, rest.len())
+    cfg.tls = true
+  } else {
+    return Invalid("redis: an address starts with redis:// or rediss:// (TLS), not \"{url}\"")
+  }
+
+  // Settings after ?
+  var query = ""
+  match rest.find("?") {
+    some(q) -> {
+      query = rest.slice(q + 1, rest.len())
+      rest = rest.slice(0, q)
+    }
+    none -> {}
+  }
+
+  // The database after /
+  match rest.find("/") {
+    some(s) -> {
+      let path = rest.slice(s + 1, rest.len())
+      rest = rest.slice(0, s)
+      if path != "" {
+        let db = path.to_int() ?? -1
+        if db < 0 {
+          return Invalid("redis: the database must be a number, like /0, not \"/{path}\"")
+        }
+        cfg.db = db
+      }
+    }
+    none -> {}
+  }
+
+  // The login before @ (the last @: a password may hold one).
+  match last_at(rest) {
+    some(at) -> {
+      let login = rest.slice(0, at)
+      rest = rest.slice(at + 1, rest.len())
+      match login.find(":") {
+        some(c) -> {
+          cfg.user = unescape(login.slice(0, c))?
+          cfg.password = unescape(login.slice(c + 1, login.len()))?
+        }
+        // redis://secret@host: Redis's own form for a password alone.
+        none -> cfg.password = unescape(login)?
+      }
+    }
+    none -> {}
+  }
+
+  if rest != "" {
+    let hp = host_port(rest, 6379)?
+    cfg.host = hp.host
+    cfg.port = hp.port
+  }
+
+  for pair in query.split("&") {
+    if pair == "" {
+      continue
+    }
+    let eq = pair.find("=") ?? pair.len()
+    let key = pair.slice(0, eq)
+    let value = unescape(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+
+    if key == "connect_timeout" or key == "timeout" {
+      let ms = value.to_int() ?? -1
+      if ms < 0 {
+        return Invalid("redis: {key} must be a number of milliseconds, not \"{value}\"")
+      }
+      if key == "timeout" {
+        cfg.timeout = ms
+      } else {
+        cfg.connect_timeout = if ms == 0 { 10000 } else { ms }
+      }
+    } else if key == "client_name" {
+      cfg.client_name = value
+    } else if key == "protocol" {
+      if value != "2" and value != "3" {
+        return Invalid("redis: protocol must be 2 or 3, not \"{value}\"")
+      }
+      cfg.protocol = value.to_int() ?? 3
+    } else if key == "ca_file" {
+      cfg.ca_file = value
+    } else if key == "cert" {
+      cfg.cert = value
+    } else if key == "key" {
+      cfg.key = value
+    } else if key == "db" {
+      let db = value.to_int() ?? -1
+      if db < 0 {
+        return Invalid("redis: db must be a number, not \"{value}\"")
+      }
+      cfg.db = db
+    } else if key == "sentinel_user" {
+      cfg.sentinel_user = value
+    } else if key == "sentinel_password" {
+      cfg.sentinel_password = value
+    } else if key == "read_from_replicas" {
+      if value != "yes" and value != "no" {
+        return Invalid("redis: read_from_replicas must be yes or no, not \"{value}\"")
+      }
+      cfg.replicas = value == "yes"
+    } else {
+      return Invalid("redis: unknown setting \"{key}\" (known: connect_timeout, timeout, client_name, protocol, db, ca_file, cert, key, sentinel_user, sentinel_password, read_from_replicas)")
+    }
+  }
+
+  if (cfg.cert == "") != (cfg.key == "") {
+    return Invalid("redis: a client certificate needs both cert= and key=")
+  }
+  if not cfg.tls and (cfg.ca_file != "" or cfg.cert != "") {
+    return Invalid("redis: ca_file, cert and key are for TLS: use rediss://")
+  }
+  cfg
+}
+
+// Where the last @ is: a password may hold one.
+private fn last_at(s: String) -> Int? {
+  var found: Int? = none
+  for i in 0..s.len() {
+    if s.byte(i) == 64 {
+      found = i
+    }
+  }
+  found
+}
+
+// %XX escapes in an address, as in a password with @ or :.
+private fn unescape(s: String) -> String! {
+  if not s.contains("%") {
+    return s
+  }
+
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 37 {
+      if i + 2 >= b.len() {
+        return Invalid("redis: a % in the address must be followed by two hex digits")
+      }
+      let hi = hex_digit(b.byte(i + 1))
+      let lo = hex_digit(b.byte(i + 2))
+      if hi < 0 or lo < 0 {
+        return Invalid("redis: a % in the address must be followed by two hex digits")
+      }
+      out.push(hi * 16 + lo)
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+
+  let bytes = Bytes.from_list(out) ?? empty()
+  match bytes.to_string() {
+    some(t) -> t
+    none -> Invalid("redis: the address has %-escapes that aren't UTF-8 text")
+  }
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}
+
+// ================================================================ sha-1
+
+// SHA-1 of `data`, as 40 hex digits: how Redis names a script. (SHA-1 is
+// only a name here, not a protection.)
+private fn sha1_hex(data: Bytes) -> String {
+  let mask = 0xFFFFFFFF
+  var h0 = 0x67452301
+  var h1 = 0xEFCDAB89
+  var h2 = 0x98BADCFE
+  var h3 = 0x10325476
+  var h4 = 0xC3D2E1F0
+
+  // The message, a 1 bit, zeros, and its length in bits: a multiple of 64
+  // bytes.
+  var bytes: List[Int] = []
+  for i in 0..data.len() {
+    bytes.push(data.byte(i))
+  }
+  bytes.push(0x80)
+  while bytes.len() % 64 != 56 {
+    bytes.push(0)
+  }
+  let bits = data.len() * 8
+  var shift = 56
+  while shift >= 0 {
+    bytes.push((bits >> shift) & 0xFF)
+    shift -= 8
+  }
+
+  var w: List[Int] = []
+  for i in 0..80 {
+    w.push(0)
+  }
+
+  var chunk = 0
+  while chunk < bytes.len() {
+    for i in 0..16 {
+      let at = chunk + i * 4
+      w[i] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]
+    }
+    for i in 16..80 {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+    }
+
+    var a = h0
+    var b = h1
+    var c = h2
+    var d = h3
+    var e = h4
+
+    for i in 0..80 {
+      var f = 0
+      var k = 0
+      if i < 20 {
+        f = (b & c) | ((~b & mask) & d)
+        k = 0x5A827999
+      } else if i < 40 {
+        f = b ^ c ^ d
+        k = 0x6ED9EBA1
+      } else if i < 60 {
+        f = (b & c) | (b & d) | (c & d)
+        k = 0x8F1BBCDC
+      } else {
+        f = b ^ c ^ d
+        k = 0xCA62C1D6
+      }
+
+      let t = (rotl(a, 5) + f + e + k + w[i]) & mask
+      e = d
+      d = c
+      c = rotl(b, 30)
+      b = a
+      a = t
+    }
+
+    h0 = (h0 + a) & mask
+    h1 = (h1 + b) & mask
+    h2 = (h2 + c) & mask
+    h3 = (h3 + d) & mask
+    h4 = (h4 + e) & mask
+    chunk += 64
+  }
+
+  hex8(h0) + hex8(h1) + hex8(h2) + hex8(h3) + hex8(h4)
+}
+
+// A 32-bit word turned left by n bits.
+private fn rotl(x: Int, n: Int) -> Int {
+  ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+}
+
+private fn hex8(x: Int) -> String {
+  let digits = "0123456789abcdef"
+  var out = ""
+  var shift = 28
+  while shift >= 0 {
+    let d = (x >> shift) & 15
+    out = out + digits.slice(d, d + 1)
+    shift -= 4
+  }
+  out
+}
