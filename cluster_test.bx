@@ -148,13 +148,13 @@ fn test_watch_on_a_cluster() -> ! {
     }
     [["DECR", "stock:\{7\}"], ["RPUSH", "orders:\{7\}", "1"]]
   }
-  assert_eq(text_of(r.watch(["stock:\{7\}"], buy)? [0]), "0")
+  assert_eq(text_of(r.watch(["stock:\{7\}"], buy)?[0]), "0")
   match r.watch(["stock:\{7\}"], buy) {
     ok(_) -> panic("sold out wasn't seen")
     err(e) -> assert_eq(e.message, "sold out")
   }
   assert_eq(r.multi([])?.len(), 0)
-  assert_eq(text_of(r.multi([["PING"], ["ECHO", "laval"]])? [1]), "laval")
+  assert_eq(text_of(r.multi([["PING"], ["ECHO", "laval"]])?[1]), "laval")
 }
 
 // ------------------------------------------------------------ slots that move

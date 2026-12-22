@@ -256,7 +256,7 @@ fn test_hashes() -> ! {
   assert_eq(r.hincr("user:1", "visits", 3)?, 3)
   assert_eq(r.hexists("user:1", "city")?, true)
   assert_eq(r.hlen("user:1")?, 3)
-  assert_eq(r.hgetall("user:1")? ["city"] ?? "", "Laval")
+  assert_eq(r.hgetall("user:1")?["city"] ?? "", "Laval")
   assert_eq(r.hdel("user:1", ["city", "nope"])?, 1)
   assert_eq(r.hgetall("nobody")?.len(), 0)
 }
@@ -319,7 +319,7 @@ fn test_sorted_sets() -> ! {
 
     let up = r.zrange("z", 0, -1)?
     assert_eq(up[0].member, "cy")
-    assert_eq(r.zrevrange("z", 0, 0)? [0].member, "bo")
+    assert_eq(r.zrevrange("z", 0, 0)?[0].member, "bo")
     assert_eq(r.zrange_by_score("z", 2.5, 1.0 / 0.0)?.len(), 2)
     assert_eq(r.zrange_by_score("z", -1.0 / 0.0, 2.0)?.len(), 1)
     assert_eq(r.zrank("z", "ana")? ?? -1, 1)
@@ -327,8 +327,8 @@ fn test_sorted_sets() -> ! {
     assert_eq(r.zcard("z")?, 3)
     assert_eq(r.zcount("z", 3.0, 4.0)?, 2)
 
-    assert_eq(r.zpopmin("z", 1)? [0].member, "cy")
-    assert_eq(r.zpopmax("z", 1)? [0].member, "bo")
+    assert_eq(r.zpopmin("z", 1)?[0].member, "cy")
+    assert_eq(r.zpopmax("z", 1)?[0].member, "bo")
     assert_eq((r.bzpopmin(["z"], 1000)? ?? redis.Scored("", 0.0)).member, "ana")
     assert(none_z(r.bzpopmin(["z"], 100)?))
     assert_eq(r.zrem("z", ["nobody"])?, 0)

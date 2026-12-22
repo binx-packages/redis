@@ -445,7 +445,7 @@ type Conn {
               let got = node.round(traced, [["ASKING".to_bytes()], cmds[i]], extra)?
               replies[i] = got[1]
             } else {
-              replies[i] = node.round(traced, [cmds[i]], extra)? [0]
+              replies[i] = node.round(traced, [cmds[i]], extra)?[0]
             }
           }
           none -> {
@@ -454,7 +454,7 @@ type Conn {
             }
             time.sleep(50 * (tries + 1))
             let node = self.node_for(box, cmds[i])?
-            replies[i] = node.round(traced, [cmds[i]], extra)? [0]
+            replies[i] = node.round(traced, [cmds[i]], extra)?[0]
           }
         }
         tries += 1
@@ -4425,7 +4425,7 @@ private fn routed(box: Channel[Steer], args: List[Bytes], primary: Bool) -> Rout
 
   // The server says where the keys are.
   if r.slot == -2 {
-    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)? [0].list()
+    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)?[0].list()
     for k in keys {
       if hash_slot(k.bytes() ?? empty()) != hash_slot(keys[0].bytes() ?? empty()) {
         return Invalid(CROSSED, {"code": "CROSSSLOT"})
