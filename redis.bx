@@ -2126,6 +2126,15 @@ enum Link {
   }
 
   // Closes the socket.
+  // This process has the connection from now on. false if it's closed.
+  fn keep(self) -> Bool {
+    match self {
+      Plain(c) -> c.keep()
+      Secure(c) -> c.keep()
+      _ -> false
+    }
+  }
+
   fn shut(self) {
     match self {
       Plain(c) -> c.close()
@@ -3483,6 +3492,8 @@ type Waiter {
 
 // The pool's process: owns every connection, and lends them one at a time.
 private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  // Opened by whoever asked for the pool: the pool's from now on.
+  let _ = first.link.keep()
   var idle: Map[Int, Conn] = {0: first}
   var lent: Map[Int, Conn] = {}
   var guards: Map[Int, Process] = {}
@@ -3512,7 +3523,9 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         match lent[id] {
           some(c) -> {
             lent.remove(id)
-            if healthy and not closed {
+            // The pool's again: stopping the process that had it doesn't
+            // close it. (Not if that happened already: then it's gone.)
+            if healthy and not closed and c.link.keep() {
               idle[id] = c
             } else {
               c.link.shut()

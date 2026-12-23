@@ -634,3 +634,40 @@ fn test_sharded_pub_sub() -> ! {
     err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
   }
 }
+
+// A process gives its connection back and is stopped later: the connection
+// is the pool's by then, so it stays open for the next one.
+fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
+  stopped_after_use(URL)
+}
+
+fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
+  stopped_after_use("rediss://:secret@localhost:56380/0?ca_file=testdata/ca.pem")
+}
+
+fn stopped_after_use(address: String) -> ! {
+  let db = redis.pool(address, 1)
+  for _ in 0..10 {
+    let used: Channel[String] = channel()
+    let worker = spawn use_and_stay(db, used)
+    let id = used.receive() ?? "no answer"
+    time.sleep(50)  // the pool has it back
+    worker.stop()
+    let _ = worker.wait()
+    assert_eq(who(db), id)
+  }
+
+  // Only a connection can be kept, not the pool that lends it.
+  assert_eq(db.link.keep(), false)
+  db.close()
+}
+
+// The server's number for the connection that answers.
+fn who(db: redis.Conn) -> String! {
+  "{db.do(["CLIENT", "ID"]).int() ?? 0}"
+}
+
+fn use_and_stay(db: redis.Conn, used: Channel[String]) {
+  used.send(who(db) ?? "failed")
+  time.sleep(60_000)
+}
