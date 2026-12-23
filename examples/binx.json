@@ -2,5 +2,10 @@
   "name": "redis_examples",
   "dependencies": {
     "redis": ".."
+  },
+  "permissions": {
+    "redis": [
+      "network"
+    ]
   }
 }

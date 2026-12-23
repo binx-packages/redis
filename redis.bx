@@ -2297,7 +2297,7 @@ type Subscriber {
   // The next message, or none after `ms` milliseconds without one (and at
   // once when the subscriber is closed).
   fn receive_within(self, ms: Int) -> Message? {
-    self.messages.receive_within(ms)
+    self.messages.receive_within(ms).value()
   }
 
   // Subscribes to more channels or patterns.
@@ -2374,7 +2374,7 @@ private fn listener(first: Conn, names: List[String], rest: Bytes, messages: Cha
     // What the subscriber asked for, without waiting.
     var closing = false
     while true {
-      match control.receive_within(0) {
+      match control.receive_within(0).value() {
         none -> break
         some(ask) -> {
           match ask {
@@ -2478,7 +2478,7 @@ private fn reconnect(cfg: Config, names: List[String], control: Channel[SubAsk])
 
   while true {
     // Channels asked for meanwhile are kept, not lost.
-    match control.receive_within(wait) {
+    match control.receive_within(wait).value() {
       some(ask) -> {
         match ask {
           Close -> return none
@@ -2776,7 +2776,7 @@ private fn sharded_hub(cfg: Config, box: Channel[Steer]?, sharded: Bool, first_o
   while true {
     var got: HubAsk? = none
     if waiting.len() > 0 {
-      got = hub.receive_within(wait)
+      got = hub.receive_within(wait).value()
     } else {
       got = hub.receive()
     }
@@ -2859,7 +2859,7 @@ private fn shard_listener(first: Conn, names: List[String], rest: Bytes, sharded
   while true {
     // What the hub asked for, without waiting.
     while true {
-      match own.receive_within(0) {
+      match own.receive_within(0).value() {
         none -> break
         some(ask) -> {
           match ask {
