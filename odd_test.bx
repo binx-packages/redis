@@ -46,7 +46,7 @@ fn play(c: net.Conn, script: List[List[String]]) {
       c.close()
       return
     }
-    c.read_bytes()
+    let _ = c.read_bytes()
     var first = true
     for piece in turn {
       if not first {
@@ -57,7 +57,7 @@ fn play(c: net.Conn, script: List[List[String]]) {
     }
   }
   // Holds the connection until the client goes.
-  c.read_bytes()
+  let _ = c.read_bytes()
   c.close()
 }
 
@@ -845,7 +845,7 @@ fn test_changes_while_reading() -> ! {
 // says so, and waits a moment before trying again.
 fn drop_tracking(c: net.Conn) {
   for piece in ["+OK\r\n", bulk("redis_version:7.0.0"), ":7\r\n", SUBSCRIBED] {
-    c.read_bytes()
+    let _ = c.read_bytes()
     c.write(piece)
   }
   time.sleep(200)

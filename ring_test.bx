@@ -127,7 +127,7 @@ fn serve(l: net.Listener, turns: List[String]) {
     none -> return
     some(c) -> {
       for t in turns {
-        c.read_bytes()
+        let _ = c.read_bytes()
         c.write(t)
       }
       c.close()
