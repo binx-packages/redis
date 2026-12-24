@@ -343,10 +343,10 @@ fn test_subscriber_odd_cases() -> ! {
   let l = listen(27407)
   let confirm = ">3\r\n+subscribe\r\n+news\r\n:1\r\n"
   spawn serve(l, [
-  // A message, an empty push, one of another kind, then the server
-  // goes away for good.
+    // A message, an empty push, one of another kind, then the server
+    // goes away for good.
     [hello(), [confirm, ">0\r\n>3\r\n+message\r\n+news\r\n+hi\r\n>2\r\n+pong\r\n+x\r\n"], closing()],
-  // Closed before confirming.
+    // Closed before confirming.
     [hello(), closing()],
   ])
 
@@ -542,17 +542,21 @@ fn test_tls_time_limit() -> ! {
   ("k126" is in slot 58, "k78" in 195, "k0" in 8579.)
 */
 fn test_a_pretend_cluster() -> ! {
-  let slots = "*4\r\n" +
-    "*3\r\n:0\r\n:99\r\n*2\r\n$0\r\n\r\n:27421\r\n" +
-    "*1\r\n:5\r\n" +
-    "*3\r\n:100\r\n:200\r\n*1\r\n+127.0.0.1\r\n" +
-    "*3\r\n:201\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:1\r\n"
+  let slots = (
+    "*4\r\n"
+    + "*3\r\n:0\r\n:99\r\n*2\r\n$0\r\n\r\n:27421\r\n"
+    + "*1\r\n:5\r\n"
+    + "*3\r\n:100\r\n:200\r\n*1\r\n+127.0.0.1\r\n"
+    + "*3\r\n:201\r\n:16383\r\n*2\r\n+127.0.0.1\r\n:1\r\n"
+  )
   // OBJECT's key is found through its subcommands (as Redis 7 lists them).
-  let commands = "*4\r\n*1\r\n+short\r\n" +
-    "*10\r\n+object\r\n:-2\r\n*0\r\n:0\r\n:0\r\n:0\r\n*0\r\n*0\r\n*0\r\n" +
-    "*1\r\n*6\r\n+object|encoding\r\n:3\r\n*0\r\n:2\r\n:2\r\n:1\r\n" +
-    "*6\r\n+get\r\n:2\r\n*1\r\n+readonly\r\n:1\r\n:1\r\n:1\r\n" +
-    "*6\r\n+xread\r\n:-4\r\n*1\r\n+movablekeys\r\n:0\r\n:0\r\n:0\r\n"
+  let commands = (
+    "*4\r\n*1\r\n+short\r\n"
+    + "*10\r\n+object\r\n:-2\r\n*0\r\n:0\r\n:0\r\n:0\r\n*0\r\n*0\r\n*0\r\n"
+    + "*1\r\n*6\r\n+object|encoding\r\n:3\r\n*0\r\n:2\r\n:2\r\n:1\r\n"
+    + "*6\r\n+get\r\n:2\r\n*1\r\n+readonly\r\n:1\r\n:1\r\n:1\r\n"
+    + "*6\r\n+xread\r\n:-4\r\n*1\r\n+movablekeys\r\n:0\r\n:0\r\n:0\r\n"
+  )
 
   let seed = listen(27420)
   spawn serve(seed, [[hello(), one(slots), one(commands)]])
@@ -572,9 +576,9 @@ fn test_a_pretend_cluster() -> ! {
   ]])
   let n2 = listen(27422)
   spawn serve(n2, [
-  // The map read again after MOVED: refused.
+    // The map read again after MOVED: refused.
     [hello(), one("-ERR no map for you\r\n")],
-  // The pool's connection.
+    // The pool's connection.
     [hello(), one("$5\r\nmoved\r\n"), one("$5\r\nagain\r\n"), one("-MOVED 58 127.0.0.1:1\r\n")],
   ])
 
@@ -886,13 +890,13 @@ fn test_a_cache_whose_server_went_away() -> ! {
 // Each step of starting a cache, refused.
 fn test_a_cache_refused() -> ! {
   let steps = [
-  // The id of the connection hearing changes.
+    // The id of the connection hearing changes.
     [[one("+OK\r\n"), one(bulk("redis_version:7.0.0")), one("-NOPERM no id\r\n")]],
-  // Its subscription.
+    // Its subscription.
     [with_turn(tracking(), closing())],
-  // Tracking on the pool's connection.
+    // Tracking on the pool's connection.
     [with_turn(tracking(), one(SUBSCRIBED)), [hello(), one("-ERR no tracking here\r\n")]],
-  // The command table.
+    // The command table.
     [with_turn(tracking(), one(SUBSCRIBED)), [hello(), one("+OK\r\n"), one("-NOPERM no table\r\n")]],
   ]
   let want = ["redis: no id", "redis: the server closed the connection", "redis: no tracking here", "redis: no table"]
