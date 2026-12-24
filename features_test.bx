@@ -286,6 +286,19 @@ fn heard_plain(r: redis.Conn, sub: redis.Subscriber, channel: String, payload: S
   Unavailable("{channel} never heard {payload}")
 }
 
+// Closed while connected: the listener lets its connection go, then ends
+// the messages. (Three times: another test may kill one's connection.)
+fn test_closing_ends_the_messages() -> ! {
+  for i in 0..3 {
+    let sub = redis.subscribe(URL, ["closing:{i}"])?
+    sub.close()
+    match sub.receive() {
+      ok(_) -> panic("a closed subscriber received")
+      err(e) -> assert_eq(e.message, "redis: the subscriber is closed")
+    }
+  }
+}
+
 fn test_pub_sub() -> ! {
   let sub = redis.subscribe(URL, ["news", "orders:*"])?
   let r = conn()
