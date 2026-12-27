@@ -265,7 +265,7 @@ Only single commands that read keys are kept (`GET`, `HGETALL`, `LRANGE`, `ZRANG
 
 ## Time limits
 
-`?timeout=2000` in the address, or `r.with_timeout(2000)` for a copy of a connection with its own limit. A blocking command (BLPOP, XREAD with a wait...) gets its own wait on top. Past the limit, the call fails with `Unavailable` (`e.fields["timeout"]` is `"yes"`) and **the connection is closed**: an answer still on its way must never be taken for the next command's. A pool replaces it; a connection of your own must be opened again.
+`?timeout=2000` in the address, or `r.with_timeout(2000)` for a copy of a connection with its own limit. A blocking command (BLPOP, XREAD with a wait...) gets its own wait on top. The limit covers sending the command too, so a frozen server can't hold up a big value. Past the limit, the call fails with `Unavailable` (`e.fields["timeout"]` is `"yes"`) and **the connection is closed**: an answer still on its way must never be taken for the next command's. A pool replaces it; a connection of your own must be opened again.
 
 ## Failures
 

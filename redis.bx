@@ -529,7 +529,7 @@ type Conn {
     let limit = if self.cfg.timeout > 0 and extra >= 0 { self.cfg.timeout + extra } else { 0 }
     let deadline = if limit > 0 { time.now_ms() + limit } else { 0 }
 
-    self.link.send(data) catch e {
+    self.link.send(data, deadline) catch e {
       self.link.shut()
       return e
     }
@@ -2097,9 +2097,16 @@ private fn login(conn: Conn, deadline: Int) -> Conn! {
 // One command while logging in, within `deadline`: server errors stay
 // replies.
 private fn ask(conn: Conn, args: List[String], deadline: Int) -> Reply! {
-  conn.link.send(encode(as_bytes(args)))?
+  conn.link.send(encode(as_bytes(args)), deadline)?
   let got = conn.link.read(empty(), 1, deadline, false)?
   got.replies[0]
+}
+
+// How many ms are left until `deadline`: at least one, so a deadline just
+// passed still gets its error.
+private fn left_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
 }
 
 // How a connection reaches the server.
@@ -2110,14 +2117,12 @@ enum Link {
   Clustered(box: Channel[Steer])
   Cached(box: Channel[CacheAsk])
 
-  // Sends `data`, or fails: the connection is closed, and can't be used.
-  fn send(self, data: Bytes) -> ! {
-    var sent = false
-
-    match self {
-      Plain(c) -> sent = c.write_bytes(data)
-      Secure(c) -> sent = c.write_bytes(data)
-      _ -> {}
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is closed, or the server stopped reading, and it
+  // can't be used.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      return Unavailable("redis: the server didn't take the command in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
     }
 
     if not sent {
@@ -2125,7 +2130,16 @@ enum Link {
     }
   }
 
-  // Closes the socket.
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      _ -> {}
+    }
+    sent
+  }
+
   // This process has the connection from now on. false if it's closed.
   fn keep(self) -> Bool {
     match self {
@@ -2135,6 +2149,7 @@ enum Link {
     }
   }
 
+  // Closes the socket.
   fn shut(self) {
     match self {
       Plain(c) -> c.close()
@@ -2150,8 +2165,7 @@ enum Link {
     var got: Bytes? = none
 
     if deadline > 0 {
-      // At least 1 ms: a deadline just passed still gets its error.
-      let left = if deadline - time.now_ms() > 1 { deadline - time.now_ms() } else { 1 }
+      let left = left_until(deadline)
       match self {
         Plain(c) -> got = c.read_bytes_within(left) catch late {
           return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
@@ -2364,10 +2378,10 @@ private fn send_listen(conn: Conn, names: List[String], on: Bool) -> ! {
   }
 
   if plain.len() > 0 {
-    conn.link.send(encode(as_bytes(prefixed([if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" }], plain))))?
+    conn.link.send(encode(as_bytes(prefixed([if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" }], plain))), 0)?
   }
   if pats.len() > 0 {
-    conn.link.send(encode(as_bytes(prefixed([if on { "PSUBSCRIBE" } else { "PUNSUBSCRIBE" }], pats))))?
+    conn.link.send(encode(as_bytes(prefixed([if on { "PSUBSCRIBE" } else { "PUNSUBSCRIBE" }], pats))), 0)?
   }
 }
 
@@ -2745,7 +2759,7 @@ private fn verb_for(name: String, sharded: Bool, on: Bool) -> String {
 }
 
 private fn send_shard(conn: Conn, verb: String, name: String) -> ! {
-  conn.link.send(encode(as_bytes([verb, name])))?
+  conn.link.send(encode(as_bytes([verb, name])), 0)?
 }
 
 // A MOVED answer ("MOVED 3999 10.0.0.2:6379") tells the cluster's process.

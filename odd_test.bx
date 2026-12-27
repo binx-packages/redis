@@ -241,6 +241,36 @@ fn test_replies_in_pieces() -> ! {
   }
 }
 
+// Answers the login, then keeps the connection and never reads from it.
+fn deaf_after_login(l: net.Listener) {
+  let c = l.accept() ?? panic("accept failed")
+  let _ = c.read_bytes()
+  for piece in hello() {
+    c.write(piece)
+  }
+  time.sleep(60_000)
+  c.close()
+}
+
+// The server logs in, then never reads again: a value too big for the
+// system to keep on its way ends at the time limit too.
+fn test_a_server_that_stops_reading() -> ! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn deaf_after_login(l)
+
+  let r = redis.connect("redis://127.0.0.1:{l.port}")?.with_timeout(300)
+  let started = time.now_ms()
+  match r.set("photo", "x".repeat(20_000_000)) {
+    ok -> panic("nobody read it")
+    err(e) -> {
+      assert_eq(kind_name(e.kind), "Unavailable")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+      assert(e.message.contains("didn't take the command in time"))
+    }
+  }
+  assert(time.now_ms() - started < 5_000)
+}
+
 fn test_server_goes_away() -> ! {
   let l = listen(27404)
   spawn serve(l, [[hello(), one("+OK\r\n"), closing()], [closing()]])
