@@ -140,14 +140,14 @@ fn test_login_failures() {
 }
 
 fn test_tls() -> ! {
-  let ca = "testdata/ca.pem"
+  let ca = "tests/data/ca.pem"
 
   let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file={ca}")?
   assert_eq(s.ping()?, "PONG")
   s.close()
 
   // An authority that didn't sign the server's certificate.
-  match redis.connect("rediss://:secret@localhost:56380?ca_file=testdata/stranger-ca.pem") {
+  match redis.connect("rediss://:secret@localhost:56380?ca_file=tests/data/stranger-ca.pem") {
     ok(_) -> panic("an unknown certificate was trusted")
     err(e) -> assert(e.message.starts_with("redis: TLS with localhost:56380 failed"))
   }

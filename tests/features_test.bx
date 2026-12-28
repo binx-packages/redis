@@ -655,7 +655,7 @@ fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
 }
 
 fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
-  stopped_after_use("rediss://:secret@localhost:56380/0?ca_file=testdata/ca.pem")
+  stopped_after_use("rediss://:secret@localhost:56380/0?ca_file=tests/data/ca.pem")
 }
 
 fn stopped_after_use(address: String) -> ! {

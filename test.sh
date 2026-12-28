@@ -6,8 +6,8 @@
 # ./test.sh, and every supported version (Redis 6.2 to 8, and Valkey), one
 # after the other, with ./test.sh --all.
 #
-# The server listens on 127.0.0.1:56379, and with TLS on 56380 (testdata's
-# certificates). The default user's password is "secret"; testdata/users.acl
+# The server listens on 127.0.0.1:56379, and with TLS on 56380 (tests/data's
+# certificates). The default user's password is "secret"; tests/data/users.acl
 # adds "app" (a password with @, :, / and é) and "reader" (only reads). A
 # Sentinel on 56381 watches it as the master "shop". A cluster of three
 # masters listens on 46391, 46392 and 46393, each with a replica on 46394
@@ -31,7 +31,7 @@ docker rm -fv "$name" "$name-sentinel" "$name-cluster" >/dev/null 2>&1 || true
 # Both on the host's network, so the address the sentinel gives for the
 # master (127.0.0.1:56379) is one the tests can reach.
 docker run -d --name "$name" --network host \
-  -v "$PWD/testdata:/testdata:ro" "$image" \
+  -v "$PWD/tests/data:/testdata:ro" "$image" \
   redis-server --bind 127.0.0.1 --port 56379 --tls-port 56380 \
     --tls-cert-file /testdata/server.pem --tls-key-file /testdata/server.key \
     --tls-ca-cert-file /testdata/ca.pem --tls-auth-clients no \

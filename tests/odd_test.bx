@@ -548,7 +548,7 @@ fn test_addresses() -> ! {
   assert_eq(connect_error("redis://:%2A%41@[::1]?connect_timeout=300").starts_with("redis: can't reach ::1:6379"), true)
 
   // The rest of the settings, through a real connection.
-  let full = "rediss://:secret@localhost:56380/1?client_name=a%2Db&cert=testdata/client.pem&key=testdata/client.key&ca_file=testdata/ca.pem&sentinel_user=x&sentinel_password=y"
+  let full = "rediss://:secret@localhost:56380/1?client_name=a%2Db&cert=tests/data/client.pem&key=tests/data/client.key&ca_file=tests/data/ca.pem&sentinel_user=x&sentinel_password=y"
   let c = redis.connect(full)?
   assert_eq(c.do(["CLIENT", "GETNAME"])?.text() ?? "", "a-b")
 }
@@ -556,7 +556,7 @@ fn test_addresses() -> ! {
 // ------------------------------------------------------------ TLS limits
 
 fn test_tls_time_limit() -> ! {
-  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file=testdata/ca.pem")?
+  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file=tests/data/ca.pem")?
   match s.with_timeout(100).do(["BLPOP", "nothing", "1"]) {
     ok(_) -> panic("no time limit over TLS")
     err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")

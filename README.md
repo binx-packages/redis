@@ -333,12 +333,12 @@ Tested against Redis 6.2, 7.2, 7.4 and 8, and Valkey 8: the oldest Redis still i
 ```sh
 ./test.sh            # Redis 7.4 in Docker, every test, coverage must be 100%
 ./test.sh --all      # every supported version, one after the other
-KEEP=1 ./test.sh     # leaves the servers running, to run one file: binx test ring_test.bx
+KEEP=1 ./test.sh     # leaves the servers running, to run one file: binx test tests/ring_test.bx
 ```
 
 Every line of `redis.bx` must run in the tests, on every version but Redis 6.2: it has no sharded channels or functions, so the lines for them can't run there; every test must still pass on it.
 
-`test.sh` starts a Redis with TLS and test users, a Sentinel and a six-node Cluster (three masters, three replicas), all on 127.0.0.1, runs `binx test --coverage --min 100`, then the example. Pretend servers in `odd_test.bx` play what a real Redis rarely or never does (cut replies, unknown bytes, a server going away, a cluster answering oddly): each must end in a clear answer or a clear error.
+`test.sh` starts a Redis with TLS and test users, a Sentinel and a six-node Cluster (three masters, three replicas), all on 127.0.0.1, runs `binx test --coverage --min 100`, then the example. Pretend servers in `tests/odd_test.bx` play what a real Redis rarely or never does (cut replies, unknown bytes, a server going away, a cluster answering oddly): each must end in a clear answer or a clear error.
 
 ## License
 
