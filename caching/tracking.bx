@@ -66,7 +66,8 @@ private fn changes(conn: Conn, rest: Bytes, box: Channel[CacheAsk], round: Int) 
     buf = buf.slice(at, buf.len())
 
     // Without a time limit, reading fails only by the server closing.
-    match conn.link.recv(0) ?? none {
+    let read = conn.link.recv(0) catch _ { none }
+    match read {
       some(chunk) -> buf = buf + chunk
       none -> {
         conn.link.shut()
