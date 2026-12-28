@@ -1,0 +1,38 @@
+/*
+  Bits.
+*/
+
+import commands.words.{prefixed}
+import connection.connections.{Conn}
+
+extend Conn {
+  // Sets the bit at `offset` (true is 1): what it was.
+  fn setbit(self, key: String, offset: Int, on: Bool) -> Bool! {
+    self.do(["SETBIT", key, "{offset}", if on { "1" } else { "0" }])?.bool()
+  }
+
+  // The bit at `offset` (false past the end).
+  fn getbit(self, key: String, offset: Int) -> Bool! {
+    self.do(["GETBIT", key, "{offset}"])?.bool()
+  }
+
+  // How many bits are 1.
+  fn bitcount(self, key: String) -> Int! {
+    self.do(["BITCOUNT", key])?.int() ?? 0
+  }
+
+  // The first bit that is `on`: none when there isn't one.
+  fn bitpos(self, key: String, on: Bool) -> Int?! {
+    let at = self.do(["BITPOS", key, if on { "1" } else { "0" }])?.int() ?? -1
+    if at < 0 {
+      return none
+    }
+    at
+  }
+
+  // Joins `keys` bit by bit into `into` ("AND", "OR", "XOR", or "NOT" of
+  // one key): the length of the result, in bytes.
+  fn bitop(self, op: String, into: String, keys: List[String]) -> Int! {
+    self.do(prefixed(["BITOP", op, into], keys))?.int() ?? 0
+  }
+}

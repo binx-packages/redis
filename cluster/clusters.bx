@@ -1,0 +1,209 @@
+/*
+  A connection to a Redis Cluster: each command to the node with its
+  keys.
+*/
+
+import time
+import cluster.slots.{key_table, slot_map}
+import cluster.steering.{Steer, masters_of, routed, steer, steer_ask}
+import connection.addresses.{parse_url}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+import connection.{links}
+
+// Keys in more than one slot, where one node must hold them all.
+let CROSSED = "redis: these keys must share a hash slot: give them the same \{tag\}, like cart:\{42\}:items and cart:\{42\}:total"
+
+// A redirect in a reply: MOVED or ASK, its slot and address.
+type Redirect {
+  ask: Bool
+  slot: Int
+  addr: String
+}
+
+extend Conn {
+  // Every master this connection reaches: in a cluster, each node holding
+  // slots (as a connection to it); otherwise just this one.
+  fn masters(self) -> List[Conn]! {
+    match self.link {
+      Clustered(box) -> {
+        var out: List[Conn] = []
+        for n in masters_of(box)? {
+          out.push(self.as_node(n))
+        }
+        out
+      }
+      _ -> [self]
+    }
+  }
+
+  // A node's connection with this one's time limit and tracer.
+  private fn as_node(self, node: Conn) -> Conn {
+    var n = node
+    n.cfg.timeout = self.cfg.timeout
+    n.tracer = self.tracer
+    n
+  }
+
+  private fn node_for(self, box: Channel[Steer], args: List[Bytes]) -> Conn! {
+    self.as_node(routed(box, args, false)?.node)
+  }
+
+  // The master for a command, even when reads may go to replicas
+  // (transactions, WATCH).
+  private fn master_for(self, box: Channel[Steer], args: List[Bytes]) -> Conn! {
+    self.as_node(routed(box, args, true)?.node)
+  }
+
+  /*
+    Commands on a cluster: each to its master, a node's commands sent
+    together, the replies put back in order. A MOVED reply moves the slot
+    in the map and the command goes to the node named; an ASK reply sends
+    it there once, after ASKING; TRYAGAIN (a slot being moved) waits a
+    little and tries again. Up to 5 times each.
+  */
+  private fn cluster_round(self, box: Channel[Steer], traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    // Who gets what.
+    var order: List[String] = []
+    var groups: Map[String, List[Int]] = {}
+    var nodes: Map[String, Conn] = {}
+    for i in 0..cmds.len() {
+      let node = self.node_for(box, cmds[i])?
+      let key = "{node.cfg.host}:{node.cfg.port}"
+      if not groups.has(key) {
+        order.push(key)
+        nodes[key] = node
+      }
+      var g = groups[key] ?? []
+      g.push(i)
+      groups[key] = g
+    }
+
+    var replies: List[Reply] = []
+    for i in 0..cmds.len() {
+      replies.push(answers.Nil)
+    }
+    for key in order {
+      let g = groups[key] ?? []
+      var part: List[List[Bytes]] = []
+      for i in g {
+        part.push(cmds[i])
+      }
+      let node = nodes[key] ?? self
+      let got = node.round(traced, part, extra)?
+      for j in 0..g.len() {
+        replies[g[j]] = got[j]
+      }
+    }
+
+    // Redirects and retries, one command at a time.
+    for i in 0..cmds.len() {
+      var tries = 0
+      while tries < 5 {
+        let r = replies[i]
+        match redirect_of(r) {
+          some(rd) -> {
+            if not rd.ask {
+              box.send(steering.Moved(rd.slot, rd.addr))
+            }
+            let node = self.as_node(steer_ask(box, steering.At(rd.addr, channel()))?.node)
+            if rd.ask {
+              let got = node.round(traced, [["ASKING".to_bytes()], cmds[i]], extra)?
+              replies[i] = got[1]
+            } else {
+              replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+            }
+          }
+          none -> {
+            if not is_tryagain(r) {
+              break
+            }
+            time.sleep(50 * (tries + 1))
+            let node = self.node_for(box, cmds[i])?
+            replies[i] = node.round(traced, [cmds[i]], extra)?[0]
+          }
+        }
+        tries += 1
+      }
+    }
+    replies
+  }
+}
+
+/*
+  A connection to a Redis Cluster. `urls`: some of its nodes (one is
+  enough; more in case one is down), with the login and settings every
+  node shares. `size`: connections kept per node.
+
+    let r = redis.cluster(["redis://:secret@10.0.0.1:6379", "redis://:secret@10.0.0.2:6379"], 10)?
+    r.set("user:42", "Ana")?
+
+  It works as any connection: each command goes to the master holding its
+  key's hash slot, and follows the cluster when slots move (MOVED and ASK
+  answers), retrying a slot being moved (TRYAGAIN). A pipeline is split
+  between the nodes and its replies come back in order. A transaction,
+  `watch` and a script run on one node: their keys must share a hash slot,
+  which a tag in braces ensures: "cart:\{42\}:items" and "cart:\{42\}:total"
+  share the slot of "42".
+  `scan`, `dbsize`, `flushdb` and `load` cover every master; `masters`
+  gives them for anything else. Commands without a key (PING, INFO,
+  PUBLISH) go to one master. For pub/sub, `redis.subscribe` to any node:
+  the cluster passes messages between them.
+*/
+fn cluster(urls: List[String], size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+  if urls.len() == 0 {
+    return Invalid("redis: a cluster connection needs at least one node")
+  }
+
+  // The first node that answers tells where every slot is.
+  var last = ""
+  for url in urls {
+    let cfg = parse_url(url)?
+    let first = cfg.open() catch e {
+      last = e.message
+      continue
+    }
+    let map = slot_map(first) catch e {
+      first.close()
+      last = e.message
+      continue
+    }
+    let keys = key_table(first) catch e {
+      first.close()
+      last = e.message
+      continue
+    }
+    first.close()
+
+    let box: Channel[Steer] = channel()
+    spawn steer(box, first.cfg, size, map, keys, none)
+    return Conn(links.Clustered(box), first.cfg, first.version, first.protocol, -1, none)
+  }
+  Unavailable("redis: no node of the cluster answered: {last}")
+}
+
+fn redirect_of(r: Reply) -> Redirect? {
+  match r {
+    ServerError(code, message) -> {
+      if code != "MOVED" and code != "ASK" {
+        return none
+      }
+      let parts = message.split(" ")
+      if parts.len() < 2 {
+        return none
+      }
+      Redirect(code == "ASK", parts[0].to_int() ?? 0, parts[1])
+    }
+    _ -> none
+  }
+}
+
+private fn is_tryagain(r: Reply) -> Bool {
+  match r {
+    ServerError(code, _) -> code == "TRYAGAIN"
+    _ -> false
+  }
+}

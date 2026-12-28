@@ -1,0 +1,78 @@
+/*
+  The connection that hears which keys changed (CLIENT TRACKING).
+*/
+
+import time
+import caching.cached.{CacheAsk}
+import caching.memory.{Tracked}
+import cluster.steering.{pool_at}
+import connection.connections.{Conn}
+import connection.resp.{empty, parse}
+import connection.settings.{Config}
+import pubsub.subscribing.{send_listen}
+
+// Opens the connection hearing changes (RESP2, subscribed to
+// __redis__:invalidate) and a pool whose connections report to it.
+fn track(cfg: Config, size: Int, box: Channel[CacheAsk], round: Int) -> Tracked! {
+  var icfg = cfg
+  icfg.protocol = 2
+  icfg.track = 0
+  let inval = icfg.open()?
+
+  let id = inval.do(["CLIENT", "ID"]) catch e {
+    inval.link.shut()
+    return e
+  }
+  let deadline = time.now_ms() + cfg.connect_timeout
+  // A failed send shows up as the read below failing.
+  send_listen(inval, ["__redis__:invalidate"], true) catch unsent {}
+  let got = inval.link.read(empty(), 1, deadline, true) catch e {
+    inval.link.shut()
+    return e
+  }
+
+  var pcfg = cfg
+  pcfg.track = id.int() ?? 0
+  let pool = pool_at({}, pcfg, size, "") catch e {
+    inval.link.shut()
+    return e
+  }
+  spawn changes(inval, got.rest, box, round)
+  Tracked(pool, inval, round)
+}
+
+// The connection hearing changes: each message names the keys that
+// changed (none: everything did), passed on to the cache.
+private fn changes(conn: Conn, rest: Bytes, box: Channel[CacheAsk], round: Int) {
+  var buf = rest
+  while true {
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          let xs = p.reply.list()
+          if xs.len() == 3 and (xs[0].text() ?? "") == "message" {
+            if xs[2].is_nil() {
+              box.send(cached.Everything(round))
+            } else {
+              box.send(cached.Changed(round, xs[2].strings()))
+            }
+          }
+        }
+      }
+    }
+    buf = buf.slice(at, buf.len())
+
+    // Without a time limit, reading fails only by the server closing.
+    match conn.link.recv(0) ?? none {
+      some(chunk) -> buf = buf + chunk
+      none -> {
+        conn.link.shut()
+        box.send(cached.Broken(round))
+        return
+      }
+    }
+  }
+}

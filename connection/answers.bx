@@ -1,0 +1,177 @@
+/*
+  What the server answers, as BinX values, and the failures it says.
+*/
+
+// What the server answers. RESP3 (Redis 6 and newer) has every case; RESP2
+// has Nil, Status, Bulk, Integer, Items and ServerError.
+enum Reply {
+  Nil
+  Status(text: String)                   // +OK, +PONG
+  Bulk(data: Bytes)                      // a value: any bytes
+  Integer(n: Int)
+  Double(x: Float)
+  Boolean(b: Bool)
+  Big(digits: String)                    // a number too large for an Int
+  Items(items: List[Reply])              // an array
+  Pairs(items: List[Reply])              // a map: key, value, key, value
+  Members(items: List[Reply])            // a set
+  Pushed(items: List[Reply])             // sent without being asked (pub/sub)
+  ServerError(code: String, message: String)
+
+  // True for a missing value (a key that doesn't exist).
+  fn is_nil(self) -> Bool {
+    match self {
+      Nil -> true
+      _ -> false
+    }
+  }
+
+  // The reply as text: a value that is valid UTF-8, a status, a number.
+  // none for a missing value, binary data, a list or an error.
+  fn text(self) -> String? {
+    match self {
+      Status(t) -> t
+      Bulk(d) -> d.to_string()
+      Integer(n) -> "{n}"
+      Double(x) -> "{x}"
+      Boolean(b) -> if b { "1" } else { "0" }
+      Big(d) -> d
+      _ -> none
+    }
+  }
+
+  // The reply's bytes: a value or a status as it came.
+  fn bytes(self) -> Bytes? {
+    match self {
+      Bulk(d) -> d
+      Status(t) -> t.to_bytes()
+      _ -> none
+    }
+  }
+
+  // The reply as a whole number: an integer, or a value that reads as one.
+  fn int(self) -> Int? {
+    match self {
+      Integer(n) -> n
+      Boolean(b) -> if b { 1 } else { 0 }
+      Bulk(d) -> (d.to_string() ?? "").to_int()
+      Status(t) -> t.to_int()
+      _ -> none
+    }
+  }
+
+  // The reply as a Float: a double, or a value that reads as one
+  // ("inf" and "-inf" included, as sorted-set scores can be).
+  fn float(self) -> Float? {
+    match self {
+      Double(x) -> x
+      Integer(n) -> n.to_float()
+      Bulk(d) -> float_of(d.to_string() ?? "")
+      Status(t) -> float_of(t)
+      _ -> none
+    }
+  }
+
+  // The reply as a Bool: 1 or 0, true or false, OK.
+  fn bool(self) -> Bool {
+    match self {
+      Boolean(b) -> b
+      Integer(n) -> n != 0
+      Status(t) -> t == "OK"
+      _ -> false
+    }
+  }
+
+  // The items of an array, a set, a map (keys and values in turn) or a
+  // pushed message; [] for anything else.
+  fn list(self) -> List[Reply] {
+    match self {
+      Items(xs) -> xs
+      Pairs(xs) -> xs
+      Members(xs) -> xs
+      Pushed(xs) -> xs
+      _ -> []
+    }
+  }
+
+  // The items as text, each one's text or "" (a missing one too).
+  fn strings(self) -> List[String] {
+    var out: List[String] = []
+    for x in self.list() {
+      out.push(x.text() ?? "")
+    }
+    out
+  }
+
+  // A map (RESP3), or a flat array of key, value, key, value (RESP2, as
+  // HGETALL and CONFIG GET answer), as a Map. Keys that aren't text are
+  // left out.
+  fn map(self) -> Map[String, Reply] {
+    var out: Map[String, Reply] = {}
+    let xs = self.list()
+    var i = 0
+
+    while i + 1 < xs.len() {
+      match xs[i].text() {
+        some(k) -> out[k] = xs[i + 1]
+        none -> {}
+      }
+      i += 2
+    }
+    out
+  }
+
+  // The map with every value as text ("" when it isn't).
+  fn string_map(self) -> Map[String, String] {
+    var out: Map[String, String] = {}
+    let m = self.map()
+    for k in m.keys() {
+      let v = m[k] ?? Nil
+      out[k] = v.text() ?? ""
+    }
+    out
+  }
+}
+
+// A number as Redis writes it: "1.5", "inf", "-inf", "+inf".
+fn float_of(t: String) -> Float? {
+  if t == "inf" or t == "+inf" {
+    return 1.0 / 0.0
+  }
+  if t == "-inf" {
+    return -1.0 / 0.0
+  }
+  t.to_float()
+}
+
+// A server error as a BinX failure, its code kept in the fields:
+//   WRONGTYPE, a bad argument     Invalid
+//   NOAUTH, WRONGPASS             Unauthorized
+//   NOPERM                        Forbidden
+//   NOSCRIPT, NOGROUP             NotFound
+//   BUSYGROUP, EXECABORT          Conflict
+//   LOADING, BUSY, MASTERDOWN,
+//   READONLY, TRYAGAIN, CLUSTERDOWN, OOM   Unavailable
+fn failure_of(code: String, message: String) -> Reply! {
+  let text = "redis: {message}"
+  let fields = {"code": code}
+
+  match code {
+    "NOAUTH" -> Unauthorized(text, fields)
+    "WRONGPASS" -> Unauthorized(text, fields)
+    "NOPERM" -> Forbidden(text, fields)
+    "NOSCRIPT" -> NotFound(text, fields)
+    "NOGROUP" -> NotFound(text, fields)
+    "BUSYGROUP" -> Conflict(text, fields)
+    "EXECABORT" -> Conflict(text, fields)
+    "LOADING" -> Unavailable(text, fields)
+    "BUSY" -> Unavailable(text, fields)
+    "MASTERDOWN" -> Unavailable(text, fields)
+    "TRYAGAIN" -> Unavailable(text, fields)
+    "CLUSTERDOWN" -> Unavailable(text, fields)
+    "OOM" -> Unavailable(text, fields)
+    // A replica after a failover: this connection can't write any more.
+    "READONLY" -> Unavailable(text, {"code": code, "broken": "yes"})
+    _ -> Invalid(text, fields)
+  }
+}

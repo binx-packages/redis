@@ -1,0 +1,348 @@
+/*
+  The process that knows the nodes, and says which one a command goes to.
+*/
+
+import time
+import cluster.clusters.{CROSSED}
+import cluster.rings.{ring_map}
+import cluster.slots.{KeyTable, SlotMap, any_master, command_key, distinct, fresh_map, has_text, hash_slot, key_index, key_slots}
+import connection.addresses.{host_port}
+import connection.connections.{Conn}
+import connection.pooling.{Ask, keep}
+import connection.resp.{empty}
+import connection.settings.{Config}
+import connection.{links}
+
+// What the cluster's process is asked.
+enum Steer {
+  // The master for a command (its arguments): the pool to it, and the
+  // key's slot (-1: no key; -2: the key's place depends on the arguments,
+  // ask the node with COMMAND GETKEYS).
+  // With `primary`, always the master; without, a read-only command may
+  // go to one of its replicas (read_from_replicas=yes).
+  Route(args: List[Bytes], primary: Bool, reply: Channel[Routed!])
+
+  // The master for a slot.
+  Slot(slot: Int, primary: Bool, reply: Channel[Routed!])
+
+  // The node at an address ("10.0.0.3:6379"), after a redirect.
+  At(addr: String, reply: Channel[Routed!])
+
+  // Every master.
+  Masters(reply: Channel[List[Conn]!])
+
+  // A MOVED answer: `slot` is at `addr` now (and the map is read again).
+  Moved(slot: Int, addr: String)
+
+  // A ring's shard stopped answering, or answers again.
+  Down(name: String)
+  Up(name: String)
+
+  // Close everything.
+  Leave
+}
+
+type Routed {
+  node: Conn
+  slot: Int
+
+  // A read-only command (it may go to a replica).
+  read: Bool
+
+  // The node is a ring's shard.
+  ring: Bool
+}
+
+// A ring: each shard's settings, by name ("host:port/db").
+type Ring {
+  cfgs: Map[String, Config]
+  names: List[String]
+}
+
+// The cluster's process: the slot map, a pool per node, and the key table.
+fn steer(box: Channel[Steer], cfg: Config, size: Int, first_map: SlotMap, keys: KeyTable, ring: Ring?) {
+  var map = first_map.slots
+  var replicas = first_map.replicas
+  var turn = 0
+  var nodes: Map[String, Conn] = {}
+  var refreshed = time.now_ms()
+  var closed = false
+  var is_ring = false
+
+  // A ring's shards that answer.
+  var up: Map[String, Bool] = {}
+  match ring {
+    some(rg) -> {
+      is_ring = true
+      for n in rg.names {
+        up[n] = has_text(distinct(map), n)
+      }
+    }
+    none -> {}
+  }
+  let what = if is_ring { "ring" } else { "cluster" }
+
+  while true {
+    let ask = box.receive() ?? Leave
+
+    // Closed: every ask hears so (the mailbox stays open, as the pool's
+    // does: a send to a closed channel would stop the sender).
+    if closed {
+      match reply_of(ask) {
+        some(r) -> r.send(Unavailable("redis: the {what} connection is closed", {"closed": "yes"}))
+        none -> {
+          match ask {
+            Masters(r) -> r.send(Unavailable("redis: the {what} connection is closed", {"closed": "yes"}))
+            _ -> {}
+          }
+        }
+      }
+      continue
+    }
+
+    // The asks answered with one node.
+    var addr = ""
+    var slot = -1
+    var read = false
+    var primary = true
+    var reply: Channel[Routed!]? = none
+
+    match ask {
+      Route(args, p, r) -> {
+        let at = key_index(args, keys)
+        slot = if at >= 0 { hash_slot(args[at]) } else { at }
+
+        // A ring's shards don't pass messages on: PUBLISH goes to the
+        // channel's shard.
+        let name = (args[0].to_string() ?? "").lower()
+        if is_ring and name == "publish" and args.len() > 1 {
+          slot = hash_slot(args[1])
+        }
+
+        // Every key in one slot (a cluster's node checks it too; a ring's
+        // shard can't).
+        let slots = key_slots(args, keys)
+        var crossed = false
+        for s in slots {
+          if s != slots[0] {
+            crossed = true
+          }
+        }
+        if crossed {
+          r.send(Invalid(CROSSED, {"code": "CROSSSLOT"}))
+          continue
+        }
+
+        addr = if slot >= 0 { map[slot] } else { any_master(map) }
+        read = keys.readonly[command_key(args, keys)] ?? false
+        primary = p
+        reply = r
+      }
+
+      Slot(s, p, r) -> {
+        slot = s
+        addr = map[s]
+        read = not p
+        primary = p
+        reply = r
+      }
+
+      At(a, r) -> {
+        addr = a
+        reply = r
+      }
+
+      Masters(r) -> {
+        var out: List[Conn] = []
+        var failed: Error? = none
+        for a in distinct(map) {
+          let ncfg = node_cfg(cfg, ring, a) catch e {
+            failed = e
+            continue
+          }
+          match pool_at(nodes, ncfg, size, a) {
+            ok(c) -> {
+              nodes[a] = c
+              out.push(c)
+            }
+            err(e) -> failed = e
+          }
+        }
+        match failed {
+          some(e) -> r.send(e)
+          none -> r.send(out)
+        }
+      }
+
+      Moved(s, a) -> {
+        map[s] = a
+
+        // The whole map again, at most twice a second (a resharding sends
+        // many MOVED at once).
+        if time.now_ms() - refreshed > 500 {
+          refreshed = time.now_ms()
+          match fresh_map(cfg, a) {
+            ok(fresh) -> {
+              map = fresh.slots
+              replicas = fresh.replicas
+            }
+            err(e) -> {}
+          }
+        }
+      }
+
+      Down(n) -> {
+        up[n] = false
+        map = ring_map(up)
+      }
+
+      Up(n) -> {
+        up[n] = true
+        map = ring_map(up)
+      }
+
+      Leave -> {
+        for a in nodes.keys() {
+          match nodes[a] {
+            some(c) -> c.close()
+            none -> {}
+          }
+        }
+        nodes = {}
+        closed = true
+      }
+    }
+
+    match reply {
+      none -> {}
+      some(r) -> {
+        if addr == "" {
+          let which = if slot >= 0 { "slot {slot}" } else { "any slot" }
+          r.send(Unavailable("redis: no node of the {what} serves {which}", {"code": "CLUSTERDOWN"}))
+          continue
+        }
+        // A read, when reads may go to replicas: the next replica in
+        // turn, or the master when none answers.
+        if read and not primary and cfg.replicas and slot != -2 {
+          let mine = replicas[addr] ?? []
+          var sent = false
+          for k in 0..mine.len() {
+            let at = mine[(turn + k) % mine.len()]
+            var rc = cfg
+            rc.readonly = true
+            match node_at(nodes, rc, size, at) {
+              ok(c) -> {
+                nodes[at] = c
+                r.send(Routed(c, slot, read, false))
+                sent = true
+                break
+              }
+              err(e) -> {}
+            }
+          }
+          turn += 1
+          if sent {
+            continue
+          }
+        }
+
+        let ncfg = node_cfg(cfg, ring, addr) catch e {
+          r.send(e)
+          continue
+        }
+        match pool_at(nodes, ncfg, size, addr) {
+          ok(c) -> {
+            nodes[addr] = c
+            r.send(Routed(c, slot, read, is_ring))
+          }
+          err(e) -> r.send(e)
+        }
+      }
+    }
+  }
+}
+
+// The pool to the node at `addr`: the one in `nodes`, or a new one.
+private fn node_at(nodes: Map[String, Conn], cfg: Config, size: Int, addr: String) -> Conn! {
+  pool_at(nodes, node_cfg(cfg, none, addr)?, size, addr)
+}
+
+// A node's settings: a ring's shard's own, or a cluster node's address
+// with the cluster's settings.
+private fn node_cfg(cfg: Config, ring: Ring?, addr: String) -> Config! {
+  match ring {
+    some(rg) -> return rg.cfgs[addr] ?? cfg
+    none -> {}
+  }
+  let hp = host_port(addr, 6379)?
+  var c = cfg
+  c.host = hp.host
+  c.port = hp.port
+  c
+}
+
+// The pool for `key` in `nodes`, or a new one with `cfg`.
+fn pool_at(nodes: Map[String, Conn], cfg: Config, size: Int, key: String) -> Conn! {
+  match nodes[key] {
+    some(c) -> return c
+    none -> {}
+  }
+  let first = cfg.open()?
+
+  let pbox: Channel[Ask] = channel()
+  spawn keep(pbox, first.cfg, size, first)
+  Conn(links.Pooled(pbox), first.cfg, first.version, first.protocol, -1, none)
+}
+
+// The node for one command.
+fn routed(box: Channel[Steer], args: List[Bytes], primary: Bool) -> Routed! {
+  let r = steer_ask(box, Route(args, primary, channel()))?
+
+  // The server says where the keys are.
+  if r.slot == -2 {
+    let keys = r.node.round(false, [prefixed_bytes(["COMMAND".to_bytes(), "GETKEYS".to_bytes()], args)], 0)?[0].list()
+    for k in keys {
+      if hash_slot(k.bytes() ?? empty()) != hash_slot(keys[0].bytes() ?? empty()) {
+        return Invalid(CROSSED, {"code": "CROSSSLOT"})
+      }
+    }
+    if keys.len() > 0 {
+      let read = not primary and r.read
+      return steer_ask(box, Slot(hash_slot(keys[0].bytes() ?? empty()), not read, channel()))
+    }
+  }
+  r
+}
+
+// Asks the cluster's process for a node, and waits for its answer (it
+// always answers).
+fn steer_ask(box: Channel[Steer], ask: Steer) -> Routed! {
+  let reply = reply_of(ask) ?? channel()
+  box.send(ask)
+  reply.receive() ?? Unavailable("redis: the cluster connection is closed")
+}
+
+// Every master, from the cluster's process.
+fn masters_of(box: Channel[Steer]) -> List[Conn]! {
+  let reply: Channel[List[Conn]!] = channel()
+  box.send(Masters(reply))
+  reply.receive() ?? Unavailable("redis: the cluster connection is closed")
+}
+
+// Where an ask for one node wants its answer.
+private fn reply_of(ask: Steer) -> Channel[Routed!]? {
+  match ask {
+    Route(_, _, r) -> r
+    Slot(_, _, r) -> r
+    At(_, r) -> r
+    _ -> none
+  }
+}
+
+private fn prefixed_bytes(start: List[Bytes], rest: List[Bytes]) -> List[Bytes] {
+  var out = start
+  for r in rest {
+    out.push(r)
+  }
+  out
+}

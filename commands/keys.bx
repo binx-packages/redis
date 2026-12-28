@@ -1,0 +1,103 @@
+/*
+  Keys of any kind: deleted, renamed, given a time to live, listed.
+*/
+
+import connection.connections.{Conn}
+
+extend Conn {
+  // Removes keys: how many existed.
+  fn delete(self, keys: List[String]) -> Int! {
+    var args = ["DEL"]
+    for k in keys {
+      args.push(k)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Removes keys without waiting for their memory to be freed (UNLINK).
+  fn unlink(self, keys: List[String]) -> Int! {
+    var args = ["UNLINK"]
+    for k in keys {
+      args.push(k)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // True when `key` exists.
+  fn exists(self, key: String) -> Bool! {
+    (self.do(["EXISTS", key])?.int() ?? 0) > 0
+  }
+
+  // Removes `key` after `ms` milliseconds: false when it doesn't exist.
+  fn expire(self, key: String, ms: Int) -> Bool! {
+    self.do(["PEXPIRE", key, "{ms}"])?.bool()
+  }
+
+  // Keeps `key` for good (no time limit): false when it had none.
+  fn persist(self, key: String) -> Bool! {
+    self.do(["PERSIST", key])?.bool()
+  }
+
+  // How long `key` has left, in ms: -1 with no limit, -2 when it doesn't
+  // exist.
+  fn ttl(self, key: String) -> Int! {
+    self.do(["PTTL", key])?.int() ?? -2
+  }
+
+  // The type of `key`: "string", "list", "hash", "set", "zset",
+  // "stream", or "none".
+  fn kind(self, key: String) -> String! {
+    self.do(["TYPE", key])?.text() ?? "none"
+  }
+
+  // Renames `key`. NotFound when it doesn't exist.
+  fn rename(self, key: String, to: String) -> ! {
+    self.do(["RENAME", key, to]) catch e {
+      if e.message.contains("no such key") {
+        return NotFound("redis: {key} doesn't exist", {"code": "ERR"})
+      }
+      return e
+    }
+  }
+
+  // Every key matching `pattern` ("user:*"), read in steps with SCAN, so
+  // the server is never blocked as it is by KEYS.
+  // In a cluster, every master's keys.
+  fn scan(self, pattern: String) -> List[String]! {
+    var out: List[String] = []
+    for node in self.masters()? {
+      for k in node.scan_with(["SCAN"], pattern)? {
+        out.push(k)
+      }
+    }
+    out
+  }
+
+  private fn scan_with(self, start: List[String], pattern: String) -> List[String]! {
+    var out: List[String] = []
+    var cursor = "0"
+
+    while true {
+      var args = start
+      args.push(cursor)
+      args.push("MATCH")
+      args.push(pattern)
+      args.push("COUNT")
+      args.push("1000")
+
+      let r = self.do(args)?.list()
+      cursor = if r.len() > 0 { r[0].text() ?? "0" } else { "0" }
+
+      if r.len() > 1 {
+        for k in r[1].list() {
+          out.push(k.text() ?? "")
+        }
+      }
+
+      if cursor == "0" {
+        break
+      }
+    }
+    out
+  }
+}

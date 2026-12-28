@@ -1,0 +1,160 @@
+/*
+  Reads answered from the program's memory: opening the cache, and what
+  its process is asked.
+*/
+
+import caching.keeper.{cache_keeper}
+import caching.memory.{Memory}
+import caching.tracking.{track}
+import cluster.slots.{key_table}
+import connection.addresses.{parse_url}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+import connection.settings.{Config}
+import connection.{links}
+
+// What the cache's process is asked.
+enum CacheAsk {
+  // An answer for a command: the cache's, or the pool to ask.
+  Get(args: List[Bytes], reply: Channel[Lookup!])
+
+  // The pool (for what isn't cached).
+  Pool(reply: Channel[Conn!])
+
+  // A fetch's answer, to keep; or forget it (it failed).
+  Store(token: Int, value: Reply)
+  Forget(token: Int)
+
+  // From the connection hearing changes: these keys changed; everything
+  // did (FLUSHALL); or the connection dropped. `round` tells an old
+  // connection's late news from the current one's.
+  Changed(round: Int, keys: List[String])
+  Everything(round: Int)
+  Broken(round: Int)
+
+  Stats(reply: Channel[CacheStats])
+  Off
+}
+
+enum Lookup {
+  Hit(value: Reply)
+
+  // Not held: ask the pool, then Store(token, ...).
+  Miss(token: Int, pool: Conn)
+
+  // Not cached at all.
+  Pass(pool: Conn)
+}
+
+// How the cache is doing.
+type CacheStats {
+  hits: Int
+  misses: Int
+  answers: Int
+}
+
+extend Conn {
+  /*
+    A command through the cache: an answer it holds, or the pool's, kept
+    for next time (unless a key it read changed meanwhile). Pipelines,
+    writes and commands whose answer changes by itself (TTL, a random
+    member) go to the pool.
+  */
+  private fn cached_round(self, box: Channel[CacheAsk], traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    if cmds.len() != 1 or extra != 0 {
+      return self.through(cache_pool(box)?).round(traced, cmds, extra)
+    }
+
+    let reply: Channel[Lookup!] = channel()
+    box.send(Get(cmds[0], reply))
+    // The cache's process always answers.
+    match (reply.receive() ?? Unavailable("redis: the cache is closed"))? {
+      Hit(v) -> return [v]
+      Miss(token, pool) -> {
+        let got = self.through(pool).round(traced, cmds, extra) catch e {
+          box.send(Forget(token))
+          return e
+        }
+        box.send(Store(token, got[0]))
+        return got
+      }
+      Pass(pool) -> return self.through(pool).round(traced, cmds, extra)
+    }
+  }
+
+  // The cache's pool, with this connection's time limit and tracer.
+  private fn through(self, pool: Conn) -> Conn {
+    var p = pool
+    p.cfg.timeout = self.cfg.timeout
+    p.tracer = self.tracer
+    p
+  }
+
+  // How the cache is doing: none when this connection has no cache.
+  fn cache_stats(self) -> CacheStats? {
+    match self.link {
+      Cached(box) -> {
+        let reply: Channel[CacheStats] = channel()
+        box.send(Stats(reply))
+        return reply.receive()
+      }
+      _ -> return none
+    }
+  }
+}
+
+/*
+  Reads answered from the program's memory, kept right by the server
+  (Redis 6's client tracking): it tells the cache which keys changed, and
+  their answers are dropped before anyone reads them again.
+
+    let r = redis.cached("redis://localhost:6379", 10, 10_000)?      // a pool of 10, up to 10,000 answers
+    r.get("city:42")?        // asks the server
+    r.get("city:42")?        // answered from memory, until city:42 changes
+    r.cache_stats()          // hits, misses, answers held
+
+  Only single commands that read keys are kept (GET, HGETALL, LRANGE,
+  ...); writes, pipelines, transactions, and reads whose answer changes by
+  itself (TTL, SRANDMEMBER) always go to the server.
+
+  A connection of the cache's own hears the changes (CLIENT TRACKING ON
+  REDIRECT, on __redis__:invalidate). When it drops, the server can't
+  tell the cache anything: every answer is dropped, and the cache starts
+  again with new connections.
+
+  An answer fetched while one of its keys changed is never kept: the
+  change is noted against the fetch still on its way.
+*/
+fn cached(url: String, size: Int, max_keys: Int) -> Conn! {
+  start_cache(parse_url(url)?, size, max_keys)
+}
+
+private fn start_cache(cfg: Config, size: Int, max_keys: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+  if max_keys < 1 {
+    return Invalid("redis: a cache holds at least 1 answer, got {max_keys}")
+  }
+
+  let box: Channel[CacheAsk] = channel()
+  let first = track(cfg, size, box, 1)?
+  let keys = key_table(first.pool) catch e {
+    first.pool.close()
+    first.inval.link.shut()
+    return e
+  }
+  spawn cache_keeper(box, cfg, size, Memory({}, {}, {}, [], 0, max_keys), keys, first)
+
+  var c = first.pool.cfg
+  c.track = 0
+  Conn(links.Cached(box), c, first.pool.version, first.pool.protocol, -1, none)
+}
+
+// The cache's pool.
+fn cache_pool(box: Channel[CacheAsk]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Pool(reply))
+  // The cache's process always answers.
+  reply.receive() ?? Unavailable("redis: the cache is closed")
+}

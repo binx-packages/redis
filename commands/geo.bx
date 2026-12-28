@@ -1,0 +1,70 @@
+/*
+  Places: coordinates, distances, what's near.
+*/
+
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+
+// A place on Earth: longitude, then latitude, in degrees (as Redis takes
+// them).
+type Place {
+  lon: Float
+  lat: Float
+}
+
+// A place found near a point, and how far it is, in metres.
+type Near {
+  name: String
+  metres: Float
+}
+
+extend Conn {
+  // Adds places by longitude and latitude: how many were new.
+  fn geoadd(self, key: String, places: Map[String, Place]) -> Int! {
+    var args = ["GEOADD", key]
+    for name in places.keys() {
+      let p = places[name] ?? Place(0.0, 0.0)
+      args.push("{p.lon}")
+      args.push("{p.lat}")
+      args.push(name)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Where a place is: none when it isn't there.
+  fn geopos(self, key: String, name: String) -> Place?! {
+    let xs = self.do(["GEOPOS", key, name])?.list()
+    if xs.len() == 0 or xs[0].is_nil() {
+      return none
+    }
+    let p = xs[0].list()
+    Place(p[0].float() ?? 0.0, p[1].float() ?? 0.0)
+  }
+
+  // The distance between two places, in metres: none when one isn't there.
+  fn geodist(self, key: String, a: String, b: String) -> Float?! {
+    self.do(["GEODIST", key, a, b, "m"])?.float()
+  }
+
+  // The places within `metres` of a point, nearest first, with their
+  // distance in metres.
+  fn geosearch(self, key: String, at: Place, metres: Float) -> List[Near]! {
+    near(self.do(["GEOSEARCH", key, "FROMLONLAT", "{at.lon}", "{at.lat}", "BYRADIUS", "{metres}", "m", "ASC", "WITHDIST"])?)
+  }
+
+  // The places within `metres` of a place already in the set, nearest
+  // first (the place itself included).
+  fn geosearch_from(self, key: String, name: String, metres: Float) -> List[Near]! {
+    near(self.do(["GEOSEARCH", key, "FROMMEMBER", name, "BYRADIUS", "{metres}", "m", "ASC", "WITHDIST"])?)
+  }
+}
+
+// GEOSEARCH ... WITHDIST: [name, distance] pairs.
+private fn near(r: Reply) -> List[Near] {
+  var out: List[Near] = []
+  for x in r.list() {
+    let pair = x.list()
+    out.push(Near(pair[0].text() ?? "", pair[1].float() ?? 0.0))
+  }
+  out
+}

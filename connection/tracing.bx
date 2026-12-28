@@ -1,0 +1,74 @@
+/*
+  What observe (or any tracer) hears of each command.
+*/
+
+import connection.connections.{Conn}
+
+// Who hears about each command.
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+extend Conn {
+  // A copy of the connection that tells `start` and `end` about every
+  // command, as go-redis calls its hooks. observe.db_start and
+  // observe.db_end fit:
+  //
+  //   let r = redis.connect(url).traced(observe.db_start, observe.db_end)
+  //
+  // `start` gets the OpenTelemetry attributes (db.system.name "redis",
+  // db.namespace, db.operation.name, server.address, server.port) and
+  // gives a token; `end` gets the token and, after a failure, error.type
+  // and error.message. Values are never sent: only command names.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  private fn trace_start(self, cmds: List[List[Bytes]]) -> String {
+    match self.tracer {
+      none -> ""
+      some(t) -> {
+        var op = ""
+        for cmd in cmds {
+          let name = if cmd.len() > 0 { (cmd[0].to_string() ?? "?").upper() } else { "?" }
+          if op == "" {
+            op = name
+          } else if cmds.len() > 1 and not op.starts_with("PIPELINE") {
+            op = if op == "MULTI" { "MULTI" } else { "PIPELINE" }
+          }
+        }
+        let start = t.start
+        start([
+          "db.system.name", "redis",
+          "db.namespace", "{self.cfg.db}",
+          "db.operation.name", op,
+          "server.address", self.cfg.host,
+          "server.port", "{self.cfg.port}"
+        ])
+      }
+    }
+  }
+
+  private fn trace_end(self, token: String, failed: Error?) {
+    match self.tracer {
+      none -> {}
+      some(t) -> {
+        match failed {
+          none -> {
+            let end = t.end
+            end(token, [])
+          }
+          some(e) -> {
+            // The server's code, else what happened to the connection.
+            let code = e.fields["code"] ?? (if (e.fields["timeout"] ?? "") == "yes" { "timeout" } else { "unavailable" })
+            let end = t.end
+            end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+          }
+        }
+      }
+    }
+  }
+}

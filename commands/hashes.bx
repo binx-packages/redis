@@ -1,0 +1,64 @@
+/*
+  Hashes.
+*/
+
+import connection.connections.{Conn}
+
+extend Conn {
+  // Sets fields of the hash at `key`: how many were new.
+  fn hset(self, key: String, fields: Map[String, String]) -> Int! {
+    var args = ["HSET", key]
+    for k in fields.keys() {
+      let v = fields[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // One field of a hash: none when it (or the hash) doesn't exist.
+  fn hget(self, key: String, field: String) -> String?! {
+    self.do(["HGET", key, field])?.text()
+  }
+
+  // Every field of a hash ({} when it doesn't exist).
+  fn hgetall(self, key: String) -> Map[String, String]! {
+    self.do(["HGETALL", key])?.string_map()
+  }
+
+  // Removes fields of a hash: how many existed.
+  fn hdel(self, key: String, fields: List[String]) -> Int! {
+    var args = ["HDEL", key]
+    for f in fields {
+      args.push(f)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // Adds `by` to a number in a hash and gives the result.
+  fn hincr(self, key: String, field: String, by: Int) -> Int! {
+    self.do(["HINCRBY", key, field, "{by}"])?.int() ?? 0
+  }
+
+  // True when the hash has the field.
+  fn hexists(self, key: String, field: String) -> Bool! {
+    self.do(["HEXISTS", key, field])?.bool()
+  }
+
+  // The number of fields in a hash.
+  fn hlen(self, key: String) -> Int! {
+    self.do(["HLEN", key])?.int() ?? 0
+  }
+
+  // The fields of a hash whose name matches `pattern`, read with HSCAN.
+  fn hscan(self, key: String, pattern: String) -> Map[String, String]! {
+    var out: Map[String, String] = {}
+    let flat = self.scan_with(["HSCAN", key], pattern)?
+    var i = 0
+    while i + 1 < flat.len() {
+      out[flat[i]] = flat[i + 1]
+      i += 2
+    }
+    out
+  }
+}

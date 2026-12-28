@@ -1,0 +1,98 @@
+/*
+  Lists, and waiting for one to have something.
+*/
+
+import commands.words.{as_bytes, prefixed, seconds, wait_for}
+import connection.connections.{Conn}
+
+// The two ends of a popped value.
+type Popped {
+  key: String
+  value: String
+}
+
+extend Conn {
+  // Adds values to the front of a list: its new length.
+  fn lpush(self, key: String, values: List[String]) -> Int! {
+    self.do(prefixed(["LPUSH", key], values))?.int() ?? 0
+  }
+
+  // Adds values to the end of a list: its new length.
+  fn rpush(self, key: String, values: List[String]) -> Int! {
+    self.do(prefixed(["RPUSH", key], values))?.int() ?? 0
+  }
+
+  // Takes the first value of a list: none when it's empty.
+  fn lpop(self, key: String) -> String?! {
+    self.do(["LPOP", key])?.text()
+  }
+
+  // Takes the last value of a list: none when it's empty.
+  fn rpop(self, key: String) -> String?! {
+    self.do(["RPOP", key])?.text()
+  }
+
+  // Values `from` to `to` of a list, both included; -1 is the last.
+  fn lrange(self, key: String, from: Int, to: Int) -> List[String]! {
+    self.do(["LRANGE", key, "{from}", "{to}"])?.strings()
+  }
+
+  // The length of a list.
+  fn llen(self, key: String) -> Int! {
+    self.do(["LLEN", key])?.int() ?? 0
+  }
+
+  // Keeps only values `from` to `to` of a list.
+  fn ltrim(self, key: String, from: Int, to: Int) -> ! {
+    self.do(["LTRIM", key, "{from}", "{to}"])?
+  }
+
+  // Removes up to `count` values equal to `value` (0: all): how many.
+  fn lrem(self, key: String, count: Int, value: String) -> Int! {
+    self.do(["LREM", key, "{count}", value])?.int() ?? 0
+  }
+
+  // Waits up to `ms` for a value at the front of any of `keys` (0: for
+  // ever), and takes it: the key and the value, or none if time ran out.
+  fn blpop(self, keys: List[String], ms: Int) -> Popped?! {
+    self.blocking_pop("BLPOP", keys, ms)
+  }
+
+  // As blpop, from the end.
+  fn brpop(self, keys: List[String], ms: Int) -> Popped?! {
+    self.blocking_pop("BRPOP", keys, ms)
+  }
+
+  private fn blocking_pop(self, cmd: String, keys: List[String], ms: Int) -> Popped?! {
+    var args = [cmd]
+    for k in keys {
+      args.push(k)
+    }
+    args.push(seconds(ms))
+
+    let r = self.call(as_bytes(args), wait_for(ms))?
+    if r.is_nil() {
+      return none
+    }
+    let xs = r.strings()
+    Popped(xs[0], xs[1])
+  }
+
+  // Moves the first (or last) value of `from` to the front (or end) of
+  // `to`, atomically: the value, or none when `from` is empty. `from_end`
+  // and `to_end` say which ends: false is the front (LEFT).
+  fn lmove(self, from: String, to: String, from_end: Bool, to_end: Bool) -> String?! {
+    self.do(["LMOVE", from, to, side(from_end), side(to_end)])?.text()
+  }
+
+  // lmove, waiting up to `ms` for a value (0: for ever): the reliable
+  // queue, where a taken job sits in a second list until it's done.
+  fn blmove(self, from: String, to: String, from_end: Bool, to_end: Bool, ms: Int) -> String?! {
+    let args = ["BLMOVE", from, to, side(from_end), side(to_end), seconds(ms)]
+    self.call(as_bytes(args), wait_for(ms))?.text()
+  }
+}
+
+private fn side(end: Bool) -> String {
+  if end { "RIGHT" } else { "LEFT" }
+}

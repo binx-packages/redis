@@ -1,0 +1,83 @@
+/*
+  The server itself: ping, information, emptying a database; publishing
+  and subscribing from an open connection.
+*/
+
+import connection.connections.{Conn}
+import pubsub.sharded.{start_sharded}
+import pubsub.subscribing.{Subscriber, start_subscribe}
+
+extend Conn {
+  // Subscribes on this connection's server (a cluster: any master; the
+  // cluster passes messages on).
+  fn subscribe(self, channels: List[String]) -> Subscriber! {
+    match self.link {
+      // Each channel on the node holding its slot (a cluster passes
+      // messages between nodes; a ring's shards don't).
+      Clustered(box) -> return start_sharded(self.cfg, box, channels, false)
+      _ -> {}
+    }
+    start_subscribe(self.cfg, channels)
+  }
+
+  // Subscribes to sharded channels (SSUBSCRIBE, Redis 7): in a cluster,
+  // each on the master holding its slot, followed when the slot moves.
+  fn subscribe_sharded(self, channels: List[String]) -> Subscriber! {
+    match self.link {
+      Clustered(box) -> return start_sharded(self.cfg, box, channels, true)
+      _ -> {}
+    }
+    start_sharded(self.cfg, none, channels, true)
+  }
+
+  // Publishes to a sharded channel: how many subscribers got it.
+  fn spublish(self, channel: String, message: String) -> Int! {
+    self.do(["SPUBLISH", channel, message])?.int() ?? 0
+  }
+
+  // PING: "PONG" when the server answers.
+  fn ping(self) -> String! {
+    self.do(["PING"])?.text() ?? ""
+  }
+
+  // Sends `message` to every subscriber of `channel`: how many got it.
+  fn publish(self, channel: String, message: String) -> Int! {
+    self.do(["PUBLISH", channel, message])?.int() ?? 0
+  }
+
+  // The number of keys in this connection's database (in a cluster, on
+  // every master together).
+  fn dbsize(self) -> Int! {
+    var n = 0
+    for node in self.masters()? {
+      n += node.do(["DBSIZE"])?.int() ?? 0
+    }
+    n
+  }
+
+  // Removes every key of this connection's database (in a cluster, on
+  // every master).
+  fn flushdb(self) -> ! {
+    for node in self.masters()? {
+      node.do(["FLUSHDB"])?
+    }
+  }
+
+  // INFO, one section or all (""), as a Map: {"redis_version": "7.4.1"}.
+  fn info(self, section: String) -> Map[String, String]! {
+    let args = if section == "" { ["INFO"] } else { ["INFO", section] }
+    var out: Map[String, String] = {}
+
+    for line in (self.do(args)?.text() ?? "").split("\n") {
+      let l = line.trim()
+      if l == "" or l.starts_with("#") {
+        continue
+      }
+      match l.find(":") {
+        some(at) -> out[l.slice(0, at)] = l.slice(at + 1, l.len())
+        none -> {}
+      }
+    }
+    out
+  }
+}

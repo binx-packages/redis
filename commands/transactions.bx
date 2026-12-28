@@ -1,0 +1,156 @@
+/*
+  Transactions: MULTI and EXEC, and WATCH for optimistic locking.
+*/
+
+import caching.cached.{cache_pool}
+import cluster.clusters.{CROSSED}
+import cluster.steering.{routed, steer_ask}
+import commands.words.{as_bytes, prefixed}
+import connection.answers.{Reply, failure_of}
+import connection.connections.{Conn, broken, refuse}
+import connection.{pooling}
+
+extend Conn {
+  // Runs commands as one transaction (MULTI ... EXEC): no other client's
+  // command runs between them. Each command's own result: a command can
+  // fail (WRONGTYPE) while the others still run, as in Redis itself. A
+  // command the server refuses before running anything (a wrong number of
+  // arguments) fails the whole transaction with Conflict, and none runs.
+  fn multi(self, cmds: List[List[String]]) -> List[Reply!]! {
+    // Without WATCH, EXEC is never aborted.
+    self.transact(cmds)? ?? []
+  }
+
+  // Optimistic locking: watches `keys`, lets `f` read them (with this
+  // connection) and say what to write, then writes it as one transaction,
+  // only if no watched key changed in the meantime. When one did, nothing
+  // is written and the call fails with Conflict (fields "watch": "yes"):
+  // call it again to retry with fresh values.
+  //
+  //   r.watch(["stock:42"], fn(c) -> List[List[String]]! {
+  //     let left = (c.get("stock:42")? ?? "0").to_int() ?? 0
+  //     if left < 1 {
+  //       return Conflict("sold out")
+  //     }
+  //     [["DECR", "stock:42"], ["RPUSH", "orders", "42"]]
+  //   })
+  fn watch(self, keys: List[String], f: fn(Conn) -> List[List[String]]!) -> List[Reply!]! {
+    match self.link {
+      // In a cluster: on the node holding the keys (one hash slot).
+      // In a cluster or a ring: on the node holding the keys, and the
+      // function's commands must stay in their slot.
+      Clustered(box) -> {
+        let w = routed(box, as_bytes(prefixed(["WATCH"], keys)), true)?
+        let node = self.as_node(w.node)
+        let checked = fn(c: Conn) -> List[List[String]]! {
+          let cmds = f(c)?
+          for cmd in cmds {
+            let r = routed(box, as_bytes(cmd), true)?
+            if r.slot >= 0 and r.slot != w.slot {
+              return Invalid(CROSSED, {"code": "CROSSSLOT"})
+            }
+          }
+          cmds
+        }
+        return node.watch(keys, checked)
+      }
+      // The cache's pool, which lends one connection for all of it.
+      Cached(box) -> return self.through(cache_pool(box)?).watch(keys, f)
+      Pooled(box) -> {
+        // One connection for the whole of it: WATCH holds on that one.
+        let c = self.lend_from(box)?
+        let out = c.watch(keys, f) catch e {
+          box.send(pooling.Give(c.lent, not broken(e)))
+          return e
+        }
+        box.send(pooling.Give(c.lent, true))
+        return out
+      }
+      _ -> {}
+    }
+
+    self.call(as_bytes(prefixed(["WATCH"], keys)), 0)?
+
+    let cmds = f(self) catch e {
+      self.call(["UNWATCH".to_bytes()], 0) catch ignored {}
+      return e
+    }
+
+    match self.transact(cmds)? {
+      some(results) -> results
+      none -> Conflict("redis: a watched key changed: nothing was written", {"watch": "yes"})
+    }
+  }
+
+  // MULTI, the commands, EXEC, in one round trip: none when EXEC says the
+  // transaction was aborted (a watched key changed).
+  private fn transact(self, cmds: List[List[String]]) -> List[Reply!]?! {
+    match self.link {
+      // In a cluster: on the node holding the first command's key (all
+      // keys must share its hash slot, or the node refuses: CROSSSLOT).
+      Clustered(box) -> {
+        if cmds.len() == 0 {
+          return []
+        }
+
+        // Every key in one slot: a ring's shard couldn't refuse the others.
+        var slot = -1
+        for c in cmds {
+          let r = routed(box, as_bytes(c), true)?
+          if r.slot >= 0 and slot >= 0 and r.slot != slot {
+            return Invalid(CROSSED, {"code": "CROSSSLOT"})
+          }
+          if r.slot >= 0 {
+            slot = r.slot
+          }
+        }
+        let node = if slot >= 0 { self.as_node(steer_ask(box, steering.Slot(slot, true, channel()))?.node) } else { self.master_for(box, as_bytes(cmds[0]))? }
+        return node.transact(cmds)
+      }
+      _ -> {}
+    }
+
+    var all: List[List[Bytes]] = [["MULTI".to_bytes()]]
+    for c in cmds {
+      refuse(as_bytes(c))?
+      all.push(as_bytes(c))
+    }
+    all.push(["EXEC".to_bytes()])
+
+    let replies = self.round(true, all, 0)?
+
+    // A command refused while queuing: EXEC answers EXECABORT. (The
+    // replies before EXEC: MULTI's, then each command's QUEUED.)
+    let exec = replies[replies.len() - 1]
+    match exec {
+      ServerError(code, message) -> {
+        for i in 0..replies.len() - 1 {
+          match replies[i] {
+            ServerError(c2, m2) -> {
+              if c2 != "EXECABORT" {
+                return Conflict("redis: the transaction was refused, nothing ran: {m2}", {"code": c2})
+              }
+            }
+            _ -> {}
+          }
+        }
+        // EXEC failed on its own (a permission, the server): its error.
+        match failure_of(code, message) {
+          err(e) -> return e
+          ok(_) -> {}
+        }
+      }
+      Nil -> return none
+      _ -> {}
+    }
+
+    var out: List[Reply!] = []
+    for r in exec.list() {
+      match r {
+        ServerError(code, message) -> out.push(failure_of(code, message))
+        _ -> out.push(r)
+      }
+    }
+    out
+  }
+}

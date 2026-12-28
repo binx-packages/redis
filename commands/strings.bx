@@ -1,0 +1,95 @@
+/*
+  Values: text and bytes, one or many at a time, and counters.
+*/
+
+import connection.connections.{Conn}
+
+extend Conn {
+  // The value of `key` as text: none when it doesn't exist.
+  fn get(self, key: String) -> String?! {
+    let r = self.do(["GET", key])?
+    if r.is_nil() {
+      return none
+    }
+    match r.text() {
+      some(t) -> return t
+      none -> return Invalid("redis: the value of {key} isn't text: use get_bytes")
+    }
+  }
+
+  // The value of `key` as Bytes: none when it doesn't exist.
+  fn get_bytes(self, key: String) -> Bytes?! {
+    self.do(["GET", key])?.bytes()
+  }
+
+  // Sets `key` to `value`, with no time limit.
+  fn set(self, key: String, value: String) -> ! {
+    self.do(["SET", key, value])?
+  }
+
+  // Sets `key` to binary `value`.
+  fn set_bytes(self, key: String, value: Bytes) -> ! {
+    self.do_bytes(["SET".to_bytes(), key.to_bytes(), value])?
+  }
+
+  // Sets `key`, removed after `ms` milliseconds.
+  fn set_for(self, key: String, value: String, ms: Int) -> ! {
+    self.do(["SET", key, value, "PX", "{ms}"])?
+  }
+
+  // Sets `key` only when it doesn't exist yet: true if it was set. With
+  // `ms` > 0 it's removed after that long: the usual lock.
+  fn set_new(self, key: String, value: String, ms: Int) -> Bool! {
+    let r = if ms > 0 {
+      self.do(["SET", key, value, "NX", "PX", "{ms}"])?
+    } else {
+      self.do(["SET", key, value, "NX"])?
+    }
+    not r.is_nil()
+  }
+
+  // Sets `key` and gives the value it had (none if it had none).
+  fn swap(self, key: String, value: String) -> String?! {
+    self.do(["SET", key, value, "GET"])?.text()
+  }
+
+  // The values of several keys at once, none for a missing one.
+  fn get_many(self, keys: List[String]) -> List[String?]! {
+    var args = ["MGET"]
+    for k in keys {
+      args.push(k)
+    }
+
+    var out: List[String?] = []
+    for r in self.do(args)?.list() {
+      out.push(r.text())
+    }
+    out
+  }
+
+  // Sets several keys at once, all or none.
+  fn set_many(self, values: Map[String, String]) -> ! {
+    var args = ["MSET"]
+    for k in values.keys() {
+      let v = values[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?
+  }
+
+  // Adds `by` to the number in `key` (0 when missing) and gives the result.
+  fn incr(self, key: String, by: Int) -> Int! {
+    self.do(["INCRBY", key, "{by}"])?.int() ?? 0
+  }
+
+  // Adds `by` to the decimal number in `key`.
+  fn incr_float(self, key: String, by: Float) -> Float! {
+    self.do(["INCRBYFLOAT", key, "{by}"])?.float() ?? 0.0
+  }
+
+  // Adds text to the end of `key`'s value: the new length.
+  fn append(self, key: String, value: String) -> Int! {
+    self.do(["APPEND", key, value])?.int() ?? 0
+  }
+}

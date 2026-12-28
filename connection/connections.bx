@@ -1,0 +1,262 @@
+/*
+  An open connection: any command, sent and answered. The commands by
+  name are in commands/, one file per kind of data: importing those files
+  here makes their functions a part of every Conn.
+*/
+
+import time
+import connection.addresses.{parse_url}
+import connection.answers.{Reply, failure_of}
+import connection.links.{Link}
+import connection.pooling.{Ask, borrow}
+import connection.resp.{empty, encode}
+import connection.settings.{Config}
+import connection.tracing.{Tracer}
+import caching.{cached}
+import cluster.{clusters, steering}
+import commands.{bits, geo, hashes, hyperloglog, keys, lists, pipelines, scripts, server, sets, sorted_sets, streams, strings, transactions}
+
+// An open connection to a Redis server.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // The server's version ("7.4.1"), and the protocol spoken (2 or 3).
+  version: String
+  protocol: Int
+
+  // Lent by a pool: its number there. -1 for a connection of its own.
+  lent: Int
+
+  // Who hears about each command (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The server's version, as it says it: "7.4.1".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it the call fails with
+  // Unavailable, and the connection can't be used again (a late answer
+  // would be taken for the next one's).
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection. Closing a pool closes every connection it
+  // holds. The connection `watch` hands to its function belongs to the
+  // pool: closing it does nothing, and it goes back when `watch` ends.
+  fn close(self) {
+    if self.lent >= 0 {
+      return
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(pooling.Shut)
+      Clustered(box) -> box.send(steering.Leave)
+      Cached(box) -> box.send(cached.Off)
+      _ -> self.link.shut()
+    }
+  }
+
+  // ---------------------------------------------------------------- do
+
+  // Runs any command, each argument apart: r.do(["HSET", "user:1", "city",
+  // "Montreal"]). A server error is a failure (see failure_of).
+  //
+  // Commands that change the connection itself are refused here, because
+  // a pooled connection is shared: SELECT (the database is in the
+  // address), MULTI, EXEC, DISCARD, WATCH and UNWATCH (use `multi` and
+  // `watch`), SUBSCRIBE and its kind (use `redis.subscribe`), MONITOR,
+  // HELLO, RESET and QUIT.
+  fn do(self, args: List[String]) -> Reply! {
+    var raw: List[Bytes] = []
+    for a in args {
+      raw.push(a.to_bytes())
+    }
+    self.do_bytes(raw)
+  }
+
+  // `do` with arguments as Bytes, for binary values.
+  fn do_bytes(self, args: List[Bytes]) -> Reply! {
+    refuse(args)?
+    self.call(args, 0)
+  }
+
+  // One command, waiting `extra` ms more than the usual time limit (for
+  // commands that block on the server, like BLPOP).
+  private fn call(self, args: List[Bytes], extra: Int) -> Reply! {
+    let replies = self.round(args.len() > 0, [args], extra)?
+    let r = replies[0]
+
+    match r {
+      ServerError(code, message) -> failure_of(code, message)
+      _ -> r
+    }
+  }
+
+  // Sends commands and reads one reply for each, on a pooled connection
+  // through a borrowed one. Server errors stay replies (ServerError). Used
+  // by `Pipeline.run`; `do` and `pipeline` are the ways to call it.
+  fn round(self, traced: Bool, cmds: List[List[Bytes]], extra: Int) -> List[Reply]! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.lend_from(box)?
+        let out = c.round(traced, cmds, extra) catch e {
+          box.send(pooling.Give(c.lent, not broken(e)))
+          return e
+        }
+        box.send(pooling.Give(c.lent, healthy_after(out)))
+        return out
+      }
+      Clustered(box) -> return self.cluster_round(box, traced, cmds, extra)
+      Cached(box) -> return self.cached_round(box, traced, cmds, extra)
+      _ -> {}
+    }
+
+    let t = if traced { self.trace_start(cmds) } else { "" }
+
+    var data = empty()
+    for cmd in cmds {
+      data = data + encode(cmd)
+    }
+
+    let out = self.exchange(data, cmds.len(), extra) catch e {
+      if traced {
+        self.trace_end(t, e)
+      }
+      return e
+    }
+
+    if traced {
+      var failed: Error? = none
+      for r in out {
+        match r {
+          ServerError(code, message) -> {
+            match failure_of(code, message) {
+              err(e) -> failed = e
+              ok(_) -> {}
+            }
+          }
+          _ -> {}
+        }
+      }
+      self.trace_end(t, failed)
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- cluster
+
+  // A connection from the pool, with this one's time limit and tracer
+  // (set on the pool with with_timeout and traced).
+  private fn lend_from(self, box: Channel[Ask]) -> Conn! {
+    var c = borrow(box)?
+    c.cfg.timeout = self.cfg.timeout
+    c.tracer = self.tracer
+    c
+  }
+
+  // Sends `data` and reads `n` replies. A failure that leaves the
+  // connection unusable (no answer in time, half a reply, the server gone)
+  // closes it: an answer still on its way must never be taken for the next
+  // command's.
+  private fn exchange(self, data: Bytes, n: Int, extra: Int) -> List[Reply]! {
+    // `extra` -1: a command that may wait for ever (BLPOP with 0).
+    let limit = if self.cfg.timeout > 0 and extra >= 0 { self.cfg.timeout + extra } else { 0 }
+    let deadline = if limit > 0 { time.now_ms() + limit } else { 0 }
+
+    self.link.send(data, deadline) catch e {
+      self.link.shut()
+      return e
+    }
+    let got = self.link.read(empty(), n, deadline, false) catch e {
+      if broken(e) {
+        self.link.shut()
+      }
+      return e
+    }
+    got.replies
+  }
+}
+
+// Commands that change the connection itself, which `do` doesn't run (see
+// Conn.do).
+fn refuse(args: List[Bytes]) -> ! {
+  if args.len() == 0 {
+    return Invalid("redis: a command needs at least its name")
+  }
+
+  let name = (args[0].to_string() ?? "").upper()
+  let advice = match name {
+    "SELECT" -> "put the database in the address (redis://host:6379/2)"
+    "MULTI" -> "use r.multi(commands)"
+    "EXEC" -> "use r.multi(commands)"
+    "DISCARD" -> "use r.multi(commands)"
+    "WATCH" -> "use r.watch(keys, fn(c) -> ...)"
+    "UNWATCH" -> "use r.watch(keys, fn(c) -> ...)"
+    "SUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "PSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "SSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "UNSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "PUNSUBSCRIBE" -> "use redis.subscribe(url, channels)"
+    "MONITOR" -> "run it in redis-cli"
+    "HELLO" -> "the connection says HELLO itself (?protocol=2 for RESP2)"
+    "RESET" -> "open a new connection"
+    "QUIT" -> "use r.close()"
+    _ -> ""
+  }
+
+  if advice != "" {
+    return Invalid("redis: {name} changes the connection itself, which may be shared: {advice}", {"command": name})
+  }
+}
+
+// A failure that leaves a connection unusable.
+fn broken(e: Error) -> Bool {
+  (e.fields["broken"] ?? "") == "yes"
+}
+
+// Replies that leave a connection unusable: READONLY (a replica, after a
+// failover).
+private fn healthy_after(replies: List[Reply]) -> Bool {
+  for r in replies {
+    match r {
+      ServerError(code, _) -> {
+        if code == "READONLY" {
+          return false
+        }
+      }
+      _ -> {}
+    }
+  }
+  true
+}
+
+/*
+  Connects to the server at `url`:
+
+    redis://localhost:6379
+    redis://:secret@cache.montreal.local:6379/2
+    redis://app:secret@cache.montreal.local/0?timeout=2000
+    rediss://cache.montreal.local:6380?ca_file=ca.pem    TLS, checked
+
+  The user and password log in (AUTH, with Redis 6 ACL users), the path
+  picks the database (0 by default). Settings, after `?`:
+
+    connect_timeout   ms to reach the server and log in (10000)
+    timeout           ms to wait for each answer (0: as long as it takes)
+    client_name       shown by CLIENT LIST ("binx" by default)
+    protocol          3 (RESP3, the default) or 2
+    ca_file           certificate authorities to trust, for rediss://
+    cert, key         a client certificate and its key, for rediss://
+
+  The connection speaks RESP3 when the server knows it (Redis 6 and
+  newer), and RESP2 with older ones.
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}

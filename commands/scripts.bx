@@ -1,0 +1,63 @@
+/*
+  Lua scripts by their SHA-1, loaded when missing, and functions.
+*/
+
+import commands.sha1.{sha1_hex}
+import commands.words.{prefixed}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+
+// A Lua script, named by its SHA-1.
+type Script {
+  source: String
+  sha: String
+}
+
+extend Conn {
+  // Runs a Lua script with its keys and arguments. The script is sent by
+  // its SHA-1 (EVALSHA), and in full only the first time a server doesn't
+  // know it, as go-redis and redis-rs do.
+  fn eval(self, s: Script, keys: List[String], args: List[String]) -> Reply! {
+    var tail = ["{keys.len()}"]
+    for k in keys {
+      tail.push(k)
+    }
+    for a in args {
+      tail.push(a)
+    }
+
+    let by_sha = self.do(prefixed(["EVALSHA", s.sha], tail)) catch e {
+      if (e.fields["code"] ?? "") == "NOSCRIPT" {
+        return self.do(prefixed(["EVAL", s.source], tail))
+      }
+      return e
+    }
+    by_sha
+  }
+
+  // Loads a script without running it (SCRIPT LOAD), so later calls never
+  // send it in full.
+  // In a cluster, on every master.
+  fn load(self, s: Script) -> ! {
+    for node in self.masters()? {
+      node.do(["SCRIPT", "LOAD", s.source])?
+    }
+  }
+
+  // Runs a function from a library loaded with FUNCTION LOAD (Redis 7).
+  fn fcall(self, name: String, keys: List[String], args: List[String]) -> Reply! {
+    var cmd = ["FCALL", name, "{keys.len()}"]
+    for k in keys {
+      cmd.push(k)
+    }
+    for a in args {
+      cmd.push(a)
+    }
+    self.do(cmd)
+  }
+}
+
+// A script, ready to run with Conn.eval.
+fn script(source: String) -> Script {
+  Script(source, sha1_hex(source.to_bytes()))
+}

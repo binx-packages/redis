@@ -1,0 +1,261 @@
+/*
+  The way to a server: TCP, TLS, or a process that lends connections;
+  logging in (HELLO, AUTH, SELECT).
+*/
+
+import net
+import time
+import tls
+import caching.cached.{CacheAsk}
+import cluster.steering.{Steer}
+import commands.words.{as_bytes}
+import connection.answers.{Reply, failure_of}
+import connection.connections.{Conn}
+import connection.pooling.{Ask}
+import connection.resp.{empty, encode, parse}
+
+// Logs in and picks the database: HELLO 3 with AUTH and SETNAME when the
+// server knows RESP3, AUTH and CLIENT SETNAME otherwise.
+fn login(conn: Conn, deadline: Int) -> Conn! {
+  var c = conn
+  var spoken = false
+
+  if conn.cfg.protocol == 3 {
+    var hello = ["HELLO", "3"]
+    if conn.cfg.password != "" {
+      hello.push("AUTH")
+      hello.push(if conn.cfg.user == "" { "default" } else { conn.cfg.user })
+      hello.push(conn.cfg.password)
+    }
+    hello.push("SETNAME")
+    hello.push(conn.cfg.client_name)
+
+    let answer = ask(conn, hello, deadline)?
+    match answer {
+      ServerError(code, message) -> {
+        // Older than Redis 6 (no HELLO), or RESP3 turned off: RESP2.
+        let old = message.contains("unknown command") or code == "NOPROTO"
+        if not old {
+          let _ = failure_of(code, message)?
+        }
+      }
+      _ -> {
+        spoken = true
+        c.protocol = 3
+        c.version = (answer.map()["version"] ?? answers.Nil).text() ?? ""
+      }
+    }
+  }
+
+  if not spoken {
+    c.protocol = 2
+
+    if conn.cfg.password != "" {
+      let auth = if conn.cfg.user == "" {
+        ["AUTH", conn.cfg.password]
+      } else {
+        ["AUTH", conn.cfg.user, conn.cfg.password]
+      }
+      match ask(conn, auth, deadline)? {
+        ServerError(code, message) -> {
+          let _ = failure_of(code, message)?
+        }
+        _ -> {}
+      }
+    }
+
+    // Named where the server allows it (an ACL may not).
+    ask(conn, ["CLIENT", "SETNAME", conn.cfg.client_name], deadline)?
+
+    // The first real answer: a server that needs a password says so here.
+    let answer = ask(conn, ["INFO", "server"], deadline)?
+    match answer {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+    let info = answer.text() ?? ""
+    for line in info.split("\n") {
+      if line.starts_with("redis_version:") {
+        c.version = line.slice(14, line.len()).trim()
+      }
+    }
+  }
+
+  if conn.cfg.db != 0 {
+    match ask(conn, ["SELECT", "{conn.cfg.db}"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
+  // Client-side caching: the server tells that connection which of the
+  // keys read here changed.
+  if conn.cfg.track > 0 {
+    match ask(conn, ["CLIENT", "TRACKING", "ON", "REDIRECT", "{conn.cfg.track}"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
+  // A cluster replica answers reads only after READONLY.
+  if conn.cfg.readonly {
+    match ask(conn, ["READONLY"], deadline)? {
+      ServerError(code, message) -> {
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+  c
+}
+
+// One command while logging in, within `deadline`: server errors stay
+// replies.
+private fn ask(conn: Conn, args: List[String], deadline: Int) -> Reply! {
+  conn.link.send(encode(as_bytes(args)), deadline)?
+  let got = conn.link.read(empty(), 1, deadline, false)?
+  got.replies[0]
+}
+
+// How many ms are left until `deadline`: at least one, so a deadline just
+// passed still gets its error.
+private fn left_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
+}
+
+// How a connection reaches the server.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+  Clustered(box: Channel[Steer])
+  Cached(box: Channel[CacheAsk])
+
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is closed, or the server stopped reading, and it
+  // can't be used.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      return Unavailable("redis: the server didn't take the command in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+    }
+
+    if not sent {
+      return Unavailable("redis: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      _ -> {}
+    }
+    sent
+  }
+
+  // This process has the connection from now on. false if it's closed.
+  fn keep(self) -> Bool {
+    match self {
+      Plain(c) -> c.keep()
+      Secure(c) -> c.keep()
+      _ -> false
+    }
+  }
+
+  // Closes the socket.
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      _ -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none)
+  // passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    if deadline > 0 {
+      let left = left_until(deadline)
+      match self {
+        Plain(c) -> got = c.read_bytes_within(left) catch late {
+          return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+        }
+        Secure(c) -> got = c.read_bytes_within(left) catch late {
+          return Unavailable("redis: no answer in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+        }
+        _ -> {}
+      }
+      return got
+    }
+
+    match self {
+      Plain(c) -> got = c.read_bytes()
+      Secure(c) -> got = c.read_bytes()
+      _ -> {}
+    }
+    got
+  }
+
+  // Reads until `n` whole replies came, starting with the bytes already
+  // in `rest`: the replies, and what came after them.
+  // Without `pushes`, what the server sends unasked (RESP3 pushes: an
+  // invalidation, a tracking notice) is skipped: it isn't a command's
+  // reply, and taking it for one would shift every reply after it.
+  fn read(self, rest: Bytes, n: Int, deadline: Int, pushes: Bool) -> Got! {
+    var buf = rest
+    var replies: List[Reply] = []
+    var at = 0
+
+    while true {
+      // Every whole reply in what came so far.
+      while replies.len() < n {
+        match parse(buf, at) {
+          some(p) -> {
+            at = p.next
+            match p.reply {
+              Pushed(_) -> {
+                if pushes {
+                  replies.push(p.reply)
+                }
+              }
+              _ -> replies.push(p.reply)
+            }
+          }
+          none -> break
+        }
+      }
+
+      if replies.len() == n {
+        return Got(replies, buf.slice(at, buf.len()))
+      }
+
+      // What was read stays out of the next parse.
+      if at > 0 {
+        buf = buf.slice(at, buf.len())
+        at = 0
+      }
+
+      match self.recv(deadline)? {
+        none -> return Unavailable("redis: the server closed the connection", {"broken": "yes"})
+        some(chunk) -> buf = buf + chunk
+      }
+    }
+  }
+}
+
+// Replies read, and the bytes after them.
+type Got {
+  replies: List[Reply]
+  rest: Bytes
+}

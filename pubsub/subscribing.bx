@@ -1,0 +1,324 @@
+/*
+  A subscriber: a process that listens on a connection of its own, and
+  opens it again when it drops.
+*/
+
+import time
+import commands.words.{as_bytes, prefixed}
+import connection.addresses.{parse_url}
+import connection.answers.{Reply, failure_of}
+import connection.connections.{Conn}
+import connection.resp.{empty, encode, parse}
+import connection.settings.{Config}
+
+/*
+  A subscriber, on a connection of its own (a subscribed connection can't
+  run other commands):
+
+    let sub = redis.subscribe(url, ["orders"])
+    while true {
+      let m = sub.receive()
+      print("{m.channel}: {m.payload}")
+    }
+
+  Channel names with `*`, `?` or `[` are patterns (PSUBSCRIBE): "orders:*"
+  gets "orders:montreal" and "orders:laval". If the connection drops, the
+  subscriber connects again and subscribes to everything again, so a
+  restart of Redis is a short gap, not an ended program (messages
+  published during the gap are lost: Redis pub/sub keeps nothing; use a
+  stream for that).
+*/
+fn subscribe(url: String, channels: List[String]) -> Subscriber! {
+  start_subscribe(parse_url(url)?, channels)
+}
+
+fn start_subscribe(cfg: Config, channels: List[String]) -> Subscriber! {
+  if channels.len() == 0 {
+    return Invalid("redis: subscribe to at least one channel")
+  }
+  let conn = cfg.open()?
+
+  // Each name is confirmed in turn: a refused one (an ACL) fails here.
+  let deadline = time.now_ms() + cfg.connect_timeout
+  // A failed send shows up as the read below failing.
+  send_listen(conn, channels, true) catch unsent {}
+  let got = conn.link.read(empty(), channels.len(), deadline, true) catch e {
+    conn.link.shut()
+    return e
+  }
+  for r in got.replies {
+    match r {
+      ServerError(code, message) -> {
+        conn.link.shut()
+        let _ = failure_of(code, message)?
+      }
+      _ -> {}
+    }
+  }
+
+  let messages: Channel[Message] = channel()
+  let control: Channel[SubAsk] = channel()
+  spawn listener(conn, channels, got.rest, messages, control)
+  Subscriber(messages, control, none)
+}
+
+// A message from a channel.
+type Message {
+  channel: String
+  pattern: String          // the pattern it matched, "" for a plain channel
+  payload: String
+}
+
+// A subscription: its messages arrive on a channel, read by a process of
+// its own, as go-redis does.
+type Subscriber {
+  messages: Channel[Message]
+  control: Channel[SubAsk]
+
+  // Sharded channels: the hub placing them on their nodes.
+  hub: Channel[HubAsk]?
+
+  // The next message, waiting as long as it takes. Unavailable once the
+  // subscriber is closed (or lost its connection for good).
+  fn receive(self) -> Message! {
+    match self.messages.receive() {
+      some(m) -> return m
+      none -> return Unavailable("redis: the subscriber is closed")
+    }
+  }
+
+  // The next message, or none after `ms` milliseconds without one (and at
+  // once when the subscriber is closed).
+  fn receive_within(self, ms: Int) -> Message? {
+    self.messages.receive_within(ms).value()
+  }
+
+  // Subscribes to more channels or patterns.
+  fn listen(self, names: List[String]) {
+    self.tell(Listen(names))
+  }
+
+  // Stops listening to channels or patterns.
+  fn stop_listening(self, names: List[String]) {
+    self.tell(Unlisten(names))
+  }
+
+  // Closes the subscription and its connections.
+  fn close(self) {
+    self.tell(Close)
+  }
+
+  private fn tell(self, ask: SubAsk) {
+    match self.hub {
+      some(h) -> h.send(User(ask))
+      none -> self.control.send(ask)
+    }
+  }
+}
+
+// What a subscriber's process is asked.
+enum SubAsk {
+  Listen(names: List[String])
+  Unlisten(names: List[String])
+  Close
+}
+
+// What a sharded subscription's hub hears: the subscriber's asks, and its
+// node listeners' reports.
+enum HubAsk {
+  User(ask: SubAsk)
+
+  // Channels a node's listener no longer hears (its connection dropped:
+  // `ended`; or the server let them go, `why` saying where they went), for
+  // the hub to place again.
+  Dropped(addr: String, names: List[String], ended: Bool, why: String)
+}
+
+// SUBSCRIBE (or UNSUBSCRIBE) for plain names, PSUBSCRIBE (PUNSUBSCRIBE)
+// for patterns.
+fn send_listen(conn: Conn, names: List[String], on: Bool) -> ! {
+  var plain: List[String] = []
+  var pats: List[String] = []
+  for n in names {
+    if is_pattern(n) {
+      pats.push(n)
+    } else {
+      plain.push(n)
+    }
+  }
+
+  if plain.len() > 0 {
+    conn.link.send(encode(as_bytes(prefixed([if on { "SUBSCRIBE" } else { "UNSUBSCRIBE" }], plain))), 0)?
+  }
+  if pats.len() > 0 {
+    conn.link.send(encode(as_bytes(prefixed([if on { "PSUBSCRIBE" } else { "PUNSUBSCRIBE" }], pats))), 0)?
+  }
+}
+
+// The subscriber's process: reads messages, does what it's asked between
+// reads, and connects again (subscribing to everything again) when the
+// connection drops.
+private fn listener(first: Conn, names: List[String], rest: Bytes, messages: Channel[Message], control: Channel[SubAsk]) {
+  var conn = first
+  var listening = names
+  var buf = rest
+
+  while true {
+    // What the subscriber asked for, without waiting.
+    var closing = false
+    while true {
+      match control.receive_within(0).value() {
+        none -> break
+        some(ask) -> {
+          match ask {
+            Listen(more) -> {
+              send_listen(conn, more, true) catch e {}
+              for n in more {
+                listening.push(n)
+              }
+            }
+            Unlisten(gone) -> {
+              send_listen(conn, gone, false) catch e {}
+              listening = without(listening, gone)
+            }
+            Close -> closing = true
+          }
+        }
+      }
+    }
+    if closing {
+      conn.link.shut()
+      messages.close()
+      return
+    }
+
+    // Whatever came, for a short while, so requests are seen soon.
+    var dropped = false
+    match conn.link.recv(time.now_ms() + 100) {
+      ok(got) -> {
+        match got {
+          some(chunk) -> buf = buf + chunk
+          none -> dropped = true
+        }
+      }
+      err(e) -> dropped = (e.fields["timeout"] ?? "") != "yes"
+    }
+
+    if dropped {
+      conn.link.shut()
+      match reconnect(conn.cfg, listening, control) {
+        some(back) -> {
+          conn = back.conn
+          listening = back.names
+          buf = empty()
+          continue
+        }
+        none -> {
+          messages.close()
+          return
+        }
+      }
+    }
+
+    // Every whole reply that came.
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          match as_message(p.reply) {
+            some(m) -> messages.send(m)
+            none -> {}
+          }
+        }
+      }
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+    }
+  }
+}
+
+// A pushed reply as a message: none for anything else (a subscription
+// confirmed, a pong).
+fn as_message(r: Reply) -> Message? {
+  let xs = r.list()
+  if xs.len() == 0 {
+    return none
+  }
+
+  let kind = xs[0].text() ?? ""
+  if kind == "message" and xs.len() >= 3 {
+    return Message(xs[1].text() ?? "", "", xs[2].text() ?? "")
+  }
+  if kind == "pmessage" and xs.len() >= 4 {
+    return Message(xs[2].text() ?? "", xs[1].text() ?? "", xs[3].text() ?? "")
+  }
+  if kind == "smessage" and xs.len() >= 3 {
+    return Message(xs[1].text() ?? "", "", xs[2].text() ?? "")
+  }
+  none
+}
+
+// Connects again, waiting longer between tries (up to 2 s), as long as it
+// takes, and subscribes again: none only when the subscriber is closed
+// meanwhile. (A failed send shows up as the next read failing, which
+// connects again.)
+private fn reconnect(cfg: Config, names: List[String], control: Channel[SubAsk]) -> Rejoined? {
+  var wait = 100
+  var listening = names
+
+  while true {
+    // Channels asked for meanwhile are kept, not lost.
+    match control.receive_within(wait).value() {
+      some(ask) -> {
+        match ask {
+          Close -> return none
+          Listen(more) -> {
+            for n in more {
+              listening.push(n)
+            }
+          }
+          Unlisten(gone) -> listening = without(listening, gone)
+          _ -> {}
+        }
+      }
+      none -> {}
+    }
+
+    match cfg.open() {
+      ok(c) -> {
+        send_listen(c, listening, true) catch unsent {}
+        return Rejoined(c, listening)
+      }
+      err(e) -> {}
+    }
+    wait = if wait < 2000 { wait * 2 } else { 2000 }
+  }
+}
+
+type Rejoined {
+  conn: Conn
+  names: List[String]
+}
+
+fn is_pattern(name: String) -> Bool {
+  name.contains("*") or name.contains("?") or name.contains("[")
+}
+
+fn without(xs: List[String], gone: List[String]) -> List[String] {
+  var out: List[String] = []
+  for x in xs {
+    var keep = true
+    for g in gone {
+      if g == x {
+        keep = false
+      }
+    }
+    if keep {
+      out.push(x)
+    }
+  }
+  out
+}

@@ -1,0 +1,187 @@
+/*
+  The cache's process.
+*/
+
+import time
+import caching.cached.{CacheAsk, CacheStats}
+import caching.memory.{Fetch, Memory, Tracked, answer_name, cacheable}
+import caching.tracking.{track}
+import cluster.slots.{KeyTable, has_text}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+import connection.settings.{Config}
+
+// The cache's process.
+fn cache_keeper(box: Channel[CacheAsk], cfg: Config, size: Int, empty_memory: Memory, keys: KeyTable, first: Tracked) {
+  var memory = empty_memory
+  var tracked: Tracked? = first
+  var round = first.round
+  var fetches: Map[Int, Fetch] = {}
+  var next = 1
+  var hits = 0
+  var misses = 0
+  var retry_at = 0
+  var closed = false
+
+  while true {
+    let ask = box.receive() ?? cached.Off
+
+    match ask {
+      Get(args, r) -> {
+        let rd = ready(cfg, size, box, closed, tracked, round, retry_at)
+        tracked = rd.tracked
+        round = rd.round
+        retry_at = rd.retry_at
+        match rd.pool {
+          err(e) -> r.send(e)
+          ok(p) -> {
+            match cacheable(args, keys) {
+              none -> r.send(cached.Pass(p))
+              some(names) -> {
+                let a = answer_name(args)
+                match memory.answers[a] {
+                  some(v) -> {
+                    hits += 1
+                    r.send(cached.Hit(v))
+                  }
+                  none -> {
+                    misses += 1
+                    fetches[next] = Fetch(a, names, false)
+                    r.send(cached.Miss(next, p))
+                    next += 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      Pool(r) -> {
+        let rd = ready(cfg, size, box, closed, tracked, round, retry_at)
+        tracked = rd.tracked
+        round = rd.round
+        retry_at = rd.retry_at
+        r.send(rd.pool)
+      }
+
+      Store(token, v) -> {
+        match fetches[token] {
+          some(f) -> {
+            fetches.remove(token)
+            if not f.stale and not is_error(v) {
+              memory.put(f.answer, f.keys, v)
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Forget(token) -> fetches.remove(token)
+
+      Changed(n, changed) -> {
+        if n == round {
+          for k in changed {
+            memory.changed(k)
+            for t in fetches.keys() {
+              let f = fetches[t] ?? Fetch("", [], true)
+              if has_text(f.keys, k) {
+                fetches[t] = Fetch(f.answer, f.keys, true)
+              }
+            }
+          }
+        }
+      }
+
+      Everything(n) -> {
+        if n == round {
+          memory.clear()
+          fetches = stale_all(fetches)
+        }
+      }
+
+      Broken(n) -> {
+        if n == round and not closed {
+          memory.clear()
+          fetches = stale_all(fetches)
+          match tracked {
+            some(t) -> t.pool.close()
+            none -> {}
+          }
+          tracked = none
+        }
+      }
+
+      Stats(r) -> r.send(CacheStats(hits, misses, memory.answers.len()))
+
+      Off -> {
+        if not closed {
+          closed = true
+          memory.clear()
+          match tracked {
+            some(t) -> {
+              t.pool.close()
+              t.inval.link.shut()
+            }
+            none -> {}
+          }
+          tracked = none
+        }
+      }
+    }
+  }
+}
+
+// The cache's pool, made again after the server lost track (at most once
+// a second), and the keeper's state after.
+type Ready {
+  tracked: Tracked?
+  round: Int
+  retry_at: Int
+  pool: Conn!
+}
+
+private fn ready(cfg: Config, size: Int, box: Channel[CacheAsk], closed: Bool, tracked: Tracked?, round: Int, retry_at: Int) -> Ready {
+  if closed {
+    return Ready(tracked, round, retry_at, refused("redis: the cache is closed"))
+  }
+  match tracked {
+    some(t) -> return Ready(tracked, round, retry_at, just(t.pool))
+    none -> {}
+  }
+  if time.now_ms() < retry_at {
+    return Ready(tracked, round, retry_at, refused("redis: the cache lost its connection to the server: trying again in a moment"))
+  }
+  match track(cfg, size, box, round + 1) {
+    ok(t) -> Ready(t, t.round, retry_at, just(t.pool))
+    err(e) -> Ready(none, round, time.now_ms() + 1000, failed(e))
+  }
+}
+
+private fn just(c: Conn) -> Conn! {
+  c
+}
+
+private fn refused(message: String) -> Conn! {
+  Unavailable(message)
+}
+
+private fn failed(e: Error) -> Conn! {
+  e
+}
+
+private fn stale_all(fetches: Map[Int, Fetch]) -> Map[Int, Fetch] {
+  var out: Map[Int, Fetch] = {}
+  for t in fetches.keys() {
+    let f = fetches[t] ?? Fetch("", [], true)
+    out[t] = Fetch(f.answer, f.keys, true)
+  }
+  out
+}
+
+private fn is_error(r: Reply) -> Bool {
+  match r {
+    ServerError(_, _) -> true
+    _ -> false
+  }
+}

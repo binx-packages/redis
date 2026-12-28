@@ -1,0 +1,230 @@
+/*
+  Addresses: redis://user:password@host:port/db?...
+*/
+
+import connection.resp.{empty}
+import connection.settings.{Config}
+
+// A host and port.
+type HostPort {
+  host: String
+  port: Int
+}
+
+// "host:port", "host", or "[::1]:6379".
+fn host_port(addr: String, default_port: Int) -> HostPort! {
+  if addr.starts_with("[") {
+    match addr.find("]") {
+      some(close) -> {
+        let host = addr.slice(1, close)
+        let rest = addr.slice(close + 1, addr.len())
+        if rest == "" {
+          return HostPort(host, default_port)
+        }
+        if not rest.starts_with(":") {
+          return Invalid("redis: \"{addr}\" isn't host:port")
+        }
+        let port = rest.slice(1, rest.len()).to_int() ?? -1
+        if port < 1 or port > 65535 {
+          return Invalid("redis: \"{addr}\" has no valid port")
+        }
+        return HostPort(host, port)
+      }
+      none -> return Invalid("redis: \"{addr}\" isn't host:port")
+    }
+  }
+
+  match addr.find(":") {
+    none -> HostPort(addr, default_port)
+    some(c) -> {
+      let port = addr.slice(c + 1, addr.len()).to_int() ?? -1
+      if port < 1 or port > 65535 {
+        return Invalid("redis: \"{addr}\" has no valid port")
+      }
+      HostPort(addr.slice(0, c), port)
+    }
+  }
+}
+
+// redis://user:password@host:port/db?setting=value&...
+fn parse_url(url: String) -> Config! {
+  var cfg = Config("localhost", 6379, "", "", 0, false, "", "", "", 10000, 0, "binx", 3, [], "", "", "", false, false, 0)
+  var rest = url
+
+  if rest.starts_with("redis://") {
+    rest = rest.slice(8, rest.len())
+  } else if rest.starts_with("rediss://") {
+    rest = rest.slice(9, rest.len())
+    cfg.tls = true
+  } else {
+    return Invalid("redis: an address starts with redis:// or rediss:// (TLS), not \"{url}\"")
+  }
+
+  // Settings after ?
+  var query = ""
+  match rest.find("?") {
+    some(q) -> {
+      query = rest.slice(q + 1, rest.len())
+      rest = rest.slice(0, q)
+    }
+    none -> {}
+  }
+
+  // The database after /
+  match rest.find("/") {
+    some(s) -> {
+      let path = rest.slice(s + 1, rest.len())
+      rest = rest.slice(0, s)
+      if path != "" {
+        let db = path.to_int() ?? -1
+        if db < 0 {
+          return Invalid("redis: the database must be a number, like /0, not \"/{path}\"")
+        }
+        cfg.db = db
+      }
+    }
+    none -> {}
+  }
+
+  // The login before @ (the last @: a password may hold one).
+  match last_at(rest) {
+    some(at) -> {
+      let login = rest.slice(0, at)
+      rest = rest.slice(at + 1, rest.len())
+      match login.find(":") {
+        some(c) -> {
+          cfg.user = unescape(login.slice(0, c))?
+          cfg.password = unescape(login.slice(c + 1, login.len()))?
+        }
+        // redis://secret@host: Redis's own form for a password alone.
+        none -> cfg.password = unescape(login)?
+      }
+    }
+    none -> {}
+  }
+
+  if rest != "" {
+    let hp = host_port(rest, 6379)?
+    cfg.host = hp.host
+    cfg.port = hp.port
+  }
+
+  for pair in query.split("&") {
+    if pair == "" {
+      continue
+    }
+    let eq = pair.find("=") ?? pair.len()
+    let key = pair.slice(0, eq)
+    let value = unescape(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+
+    if key == "connect_timeout" or key == "timeout" {
+      let ms = value.to_int() ?? -1
+      if ms < 0 {
+        return Invalid("redis: {key} must be a number of milliseconds, not \"{value}\"")
+      }
+      if key == "timeout" {
+        cfg.timeout = ms
+      } else {
+        cfg.connect_timeout = if ms == 0 { 10000 } else { ms }
+      }
+    } else if key == "client_name" {
+      cfg.client_name = value
+    } else if key == "protocol" {
+      if value != "2" and value != "3" {
+        return Invalid("redis: protocol must be 2 or 3, not \"{value}\"")
+      }
+      cfg.protocol = value.to_int() ?? 3
+    } else if key == "ca_file" {
+      cfg.ca_file = value
+    } else if key == "cert" {
+      cfg.cert = value
+    } else if key == "key" {
+      cfg.key = value
+    } else if key == "db" {
+      let db = value.to_int() ?? -1
+      if db < 0 {
+        return Invalid("redis: db must be a number, not \"{value}\"")
+      }
+      cfg.db = db
+    } else if key == "sentinel_user" {
+      cfg.sentinel_user = value
+    } else if key == "sentinel_password" {
+      cfg.sentinel_password = value
+    } else if key == "read_from_replicas" {
+      if value != "yes" and value != "no" {
+        return Invalid("redis: read_from_replicas must be yes or no, not \"{value}\"")
+      }
+      cfg.replicas = value == "yes"
+    } else {
+      return Invalid("redis: unknown setting \"{key}\" (known: connect_timeout, timeout, client_name, protocol, db, ca_file, cert, key, sentinel_user, sentinel_password, read_from_replicas)")
+    }
+  }
+
+  if (cfg.cert == "") != (cfg.key == "") {
+    return Invalid("redis: a client certificate needs both cert= and key=")
+  }
+  if not cfg.tls and (cfg.ca_file != "" or cfg.cert != "") {
+    return Invalid("redis: ca_file, cert and key are for TLS: use rediss://")
+  }
+  cfg
+}
+
+// Where the last @ is: a password may hold one.
+private fn last_at(s: String) -> Int? {
+  var found: Int? = none
+  for i in 0..s.len() {
+    if s.byte(i) == 64 {
+      found = i
+    }
+  }
+  found
+}
+
+// %XX escapes in an address, as in a password with @ or :.
+private fn unescape(s: String) -> String! {
+  if not s.contains("%") {
+    return s
+  }
+
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 37 {
+      if i + 2 >= b.len() {
+        return Invalid("redis: a % in the address must be followed by two hex digits")
+      }
+      let hi = hex_digit(b.byte(i + 1))
+      let lo = hex_digit(b.byte(i + 2))
+      if hi < 0 or lo < 0 {
+        return Invalid("redis: a % in the address must be followed by two hex digits")
+      }
+      out.push(hi * 16 + lo)
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+
+  let bytes = Bytes.from_list(out) ?? empty()
+  match bytes.to_string() {
+    some(t) -> t
+    none -> Invalid("redis: the address has %-escapes that aren't UTF-8 text")
+  }
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}

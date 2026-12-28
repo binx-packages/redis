@@ -1,0 +1,159 @@
+/*
+  The wire: RESP2 and RESP3, byte by byte.
+*/
+
+import connection.answers.{Reply, float_of}
+
+// A reply parsed, and where the next one starts.
+type Parsed {
+  reply: Reply
+  next: Int
+}
+
+// A command as RESP: an array of bulk strings.
+//   *3\r\n$3\r\nSET\r\n$4\r\ncity\r\n$8\r\nMontreal\r\n
+fn encode(args: List[Bytes]) -> Bytes {
+  var out = "*{args.len()}\r\n".to_bytes()
+  for a in args {
+    out = out + "${a.len()}\r\n".to_bytes() + a + crlf()
+  }
+  out
+}
+
+private fn crlf() -> Bytes {
+  "\r\n".to_bytes()
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+// The reply that starts at `at`, or none when it hasn't all come yet.
+fn parse(b: Bytes, at: Int) -> Parsed? {
+  if at >= b.len() {
+    return none
+  }
+
+  let kind = b.byte(at)
+  let line = line_end(b, at + 1) ?? -1
+  if line < 0 {
+    return none
+  }
+  let head = b.slice(at + 1, line).to_string() ?? ""
+  let after = line + 2
+
+  match kind {
+    // + simple string
+    43 -> Parsed(answers.Status(head), after)
+
+    // - error: "WRONGTYPE Operation against ..."
+    45 -> Parsed(error_reply(head), after)
+
+    // : integer
+    58 -> Parsed(answers.Integer(head.to_int() ?? 0), after)
+
+    // $ bulk string, = verbatim string ("txt:..."), ! bulk error
+    36 -> bulk(b, head, after, 36)
+    61 -> bulk(b, head, after, 61)
+    33 -> bulk(b, head, after, 33)
+
+    // _ null
+    95 -> Parsed(answers.Nil, after)
+
+    // , double
+    44 -> Parsed(answers.Double(float_of(head) ?? 0.0), after)
+
+    // # boolean
+    35 -> Parsed(answers.Boolean(head == "t"), after)
+
+    // ( big number
+    40 -> Parsed(answers.Big(head), after)
+
+    // * array, ~ set, > push: n items. % map: n pairs.
+    42 -> aggregate(b, head, after, 42)
+    126 -> aggregate(b, head, after, 126)
+    62 -> aggregate(b, head, after, 62)
+    37 -> aggregate(b, head, after, 37)
+
+    // | attributes: a map of extra information, then the real reply.
+    124 -> {
+      match aggregate(b, head, after, 37) {
+        some(attrs) -> parse(b, attrs.next)
+        none -> none
+      }
+    }
+
+    _ -> Parsed(answers.ServerError("PROTOCOL", "redis: the server sent something that isn't RESP (byte {kind})"), b.len())
+  }
+}
+
+// Where the line starting at `from` ends (its \r), or none if it hasn't.
+private fn line_end(b: Bytes, from: Int) -> Int? {
+  var i = from
+  let n = b.len()
+  while i + 1 < n {
+    if b.byte(i) == 13 and b.byte(i + 1) == 10 {
+      return i
+    }
+    i += 1
+  }
+  none
+}
+
+private fn error_reply(text: String) -> Reply {
+  match text.find(" ") {
+    some(sp) -> answers.ServerError(text.slice(0, sp), text.slice(sp + 1, text.len()))
+    none -> answers.ServerError(text, text)
+  }
+}
+
+private fn bulk(b: Bytes, head: String, after: Int, kind: Int) -> Parsed? {
+  let n = head.to_int() ?? -1
+  if n < 0 {
+    return Parsed(answers.Nil, after)
+  }
+  if after + n + 2 > b.len() {
+    return none
+  }
+
+  var data = b.slice(after, after + n)
+  let next = after + n + 2
+
+  // A verbatim string starts with its format: "txt:" or "mkd:".
+  if kind == 61 and n >= 4 {
+    data = data.slice(4, n)
+  }
+  if kind == 33 {
+    return Parsed(error_reply(data.to_string() ?? "ERR"), next)
+  }
+  Parsed(answers.Bulk(data), next)
+}
+
+private fn aggregate(b: Bytes, head: String, after: Int, kind: Int) -> Parsed? {
+  let n = head.to_int() ?? -1
+  if n < 0 {
+    return Parsed(answers.Nil, after)
+  }
+
+  let count = if kind == 37 { n * 2 } else { n }
+  var items: List[Reply] = []
+  var at = after
+
+  for i in 0..count {
+    match parse(b, at) {
+      some(p) -> {
+        items.push(p.reply)
+        at = p.next
+      }
+      none -> return none
+    }
+  }
+
+  let r = match kind {
+    126 -> answers.Members(items)
+    62 -> answers.Pushed(items)
+    37 -> answers.Pairs(items)
+    _ -> answers.Items(items)
+  }
+  Parsed(r, at)
+}

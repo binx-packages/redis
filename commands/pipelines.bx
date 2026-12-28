@@ -1,0 +1,66 @@
+/*
+  Pipelines: many commands in one round trip.
+*/
+
+import commands.words.{as_bytes}
+import connection.answers.{Reply, failure_of}
+import connection.connections.{Conn, refuse}
+
+// Commands collected to be sent together.
+type Pipeline {
+  conn: Conn
+  cmds: List[List[Bytes]]
+
+  // Adds a command.
+  fn add(self, args: List[String]) -> Pipeline {
+    var p = self
+    p.cmds.push(as_bytes(args))
+    p
+  }
+
+  // Adds a command with arguments as Bytes.
+  fn add_bytes(self, args: List[Bytes]) -> Pipeline {
+    var p = self
+    p.cmds.push(args)
+    p
+  }
+
+  // The number of commands collected.
+  fn len(self) -> Int {
+    self.cmds.len()
+  }
+
+  // Sends every command at once and gives each one's own result, in
+  // order: a command that fails doesn't stop the others. The call itself
+  // fails only when the server can't be reached.
+  fn run(self) -> List[Reply!]! {
+    if self.cmds.len() == 0 {
+      return []
+    }
+    for c in self.cmds {
+      refuse(c)?
+    }
+
+    let replies = self.conn.round(true, self.cmds, 0)?
+    var out: List[Reply!] = []
+    for r in replies {
+      match r {
+        ServerError(code, message) -> out.push(failure_of(code, message))
+        _ -> out.push(r)
+      }
+    }
+    out
+  }
+}
+
+extend Conn {
+  // A pipeline: commands collected, then sent together in one round trip.
+  //
+  //   let replies = r.pipeline()
+  //     .add(["INCR", "visits"])
+  //     .add(["EXPIRE", "visits", "60"])
+  //     .run()
+  fn pipeline(self) -> Pipeline {
+    Pipeline(self, [])
+  }
+}

@@ -1,0 +1,24 @@
+/*
+  Counting different values without keeping them (HyperLogLog).
+*/
+
+import commands.words.{prefixed}
+import connection.connections.{Conn}
+
+extend Conn {
+  // Counts values seen, in about 12 KB however many there are (an
+  // estimate, within about 1%): true when the estimate changed.
+  fn pfadd(self, key: String, values: List[String]) -> Bool! {
+    self.do(prefixed(["PFADD", key], values))?.bool()
+  }
+
+  // About how many different values `keys` have seen together.
+  fn pfcount(self, keys: List[String]) -> Int! {
+    self.do(prefixed(["PFCOUNT"], keys))?.int() ?? 0
+  }
+
+  // Joins the counts of `keys` into `into`.
+  fn pfmerge(self, into: String, keys: List[String]) -> ! {
+    self.do(prefixed(["PFMERGE", into], keys))?
+  }
+}

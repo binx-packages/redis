@@ -1,0 +1,55 @@
+/*
+  The master that Redis Sentinel names, and the new one after a
+  failover.
+*/
+
+import connection.addresses.{parse_url}
+import connection.connections.{Conn}
+import connection.pooling.{Ask, keep}
+import connection.settings.{Config}
+import connection.{links}
+
+/*
+  Connects to the master that Redis Sentinel names, and to the new one
+  after a failover:
+
+    let r = redis.sentinel(["sentinel-1:26379", "sentinel-2:26379"], "shop", "redis://:secret@/0")
+
+  `url` gives the master's login, database and settings (its host is left
+  out: the sentinels say where the master is). `sentinel_password=` (and
+  `sentinel_user=`) in it log in to the sentinels themselves. For a pool
+  that follows failovers, `redis.sentinel_pool(...)`.
+*/
+fn sentinel(sentinels: List[String], master: String, url: String) -> Conn! {
+  sentinel_config(sentinels, master, url)?.open()
+}
+
+// A pool of connections to the master the sentinels name: connections
+// broken by a failover are replaced by ones to the new master.
+fn sentinel_pool(sentinels: List[String], master: String, url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = sentinel_config(sentinels, master, url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, cfg, size, first)
+
+  Conn(links.Pooled(box), first.cfg, first.version, first.protocol, -1, none)
+}
+
+private fn sentinel_config(sentinels: List[String], master: String, url: String) -> Config! {
+  if master == "" {
+    return Invalid("redis: a sentinel connection needs the master's name")
+  }
+  if sentinels.len() == 0 {
+    return Invalid("redis: a sentinel connection needs at least one sentinel")
+  }
+
+  var cfg = parse_url(url)?
+  cfg.sentinels = sentinels
+  cfg.master = master
+  cfg
+}

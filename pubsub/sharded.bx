@@ -1,0 +1,451 @@
+/*
+  Sharded channels (Redis 7): one connection to each node that has some
+  of them.
+*/
+
+import time
+import cluster.clusters.{redirect_of}
+import cluster.slots.{has_text, hash_slot}
+import cluster.steering.{Steer, steer_ask}
+import commands.words.{as_bytes}
+import connection.addresses.{parse_url}
+import connection.answers.{failure_of}
+import connection.connections.{Conn}
+import connection.resp.{empty, encode, parse}
+import connection.settings.{Config}
+import pubsub.subscribing.{HubAsk, Message, SubAsk, Subscriber, as_message, is_pattern, without}
+
+/*
+  Sharded channels (Redis 7): a message reaches only the subscribers of
+  the node holding the channel's slot, so a cluster's traffic is spread
+  between its nodes instead of copied to all of them.
+
+    let sub = redis.subscribe_sharded("redis://localhost:6379", ["orders:{42}"])
+    let sub = cluster.subscribe_sharded(["orders:{42}", "orders:{7}"])
+
+  A hub process places each channel on its node, with a listener per
+  node feeding one mailbox. When a node's connection drops, or the server
+  lets a channel go (its slot moved), the hub places those channels again,
+  waiting longer between tries (up to 2 s).
+*/
+fn subscribe_sharded(url: String, channels: List[String]) -> Subscriber! {
+  start_sharded(parse_url(url)?, none, channels, true)
+}
+
+// With `sharded`, SSUBSCRIBE; without, SUBSCRIBE (PSUBSCRIBE for a
+// pattern) on the node holding each name's slot.
+fn start_sharded(cfg: Config, box: Channel[Steer]?, channels: List[String], sharded: Bool) -> Subscriber! {
+  if channels.len() == 0 {
+    return Invalid("redis: subscribe to at least one channel")
+  }
+  let messages: Channel[Message] = channel()
+  let hub: Channel[HubAsk] = channel()
+
+  // Placed now, so a refusal (an ACL, a server older than Redis 7) shows
+  // here; a slot moving meanwhile is followed, a few times.
+  var p = Placing({}, {}, channels, none)
+  var tries = 0
+  while p.left.len() > 0 {
+    match p.failure {
+      some(e) -> {
+        close_shards(p.owners)
+        return e
+      }
+      none -> {}
+    }
+    if tries == 5 {
+      close_shards(p.owners)
+      return Unavailable("redis: the channels kept moving between nodes: {p.left.join(", ")}")
+    }
+    p = place(cfg, box, sharded, p.left, p.owners, p.placed, messages, hub)
+    tries += 1
+  }
+
+  spawn sharded_hub(cfg, box, sharded, p.owners, p.placed, messages, hub)
+  Subscriber(messages, channel(), hub)
+}
+
+// Where channels are: each node's listener, and each channel's node.
+type Placing {
+  owners: Map[String, Channel[SubAsk]]
+  placed: Map[String, String]
+
+  // Not placed yet, and why (a failure; none when they only moved).
+  left: List[String]
+  failure: Error?
+}
+
+// A channel's node: its address and how to connect to it.
+type Shard {
+  addr: String
+  cfg: Config
+}
+
+// A node's connection after SSUBSCRIBE: none when every channel moved.
+type Opened {
+  conn: Conn?
+  rest: Bytes
+  moved: List[String]
+  why: String
+}
+
+private fn resolve(cfg: Config, box: Channel[Steer]?, sharded: Bool, name: String) -> Shard! {
+  match box {
+    none -> Shard("{cfg.host}:{cfg.port}", cfg)
+    some(b) -> {
+      let r = steer_ask(b, steering.Slot(hash_slot(name.to_bytes()), true, channel()))?
+
+      // A pattern matches channels on every shard of a ring, which don't
+      // pass messages to each other (a cluster's nodes do).
+      if r.ring and not sharded and is_pattern(name) {
+        return Invalid("redis: a ring can't follow the pattern \"{name}\" across its shards: subscribe to it on each one (r.masters())")
+      }
+      Shard("{r.node.cfg.host}:{r.node.cfg.port}", r.node.cfg)
+    }
+  }
+}
+
+// Places channels on their nodes: on a node's listener when there is
+// one, else on a new connection, confirmed.
+private fn place(cfg: Config, box: Channel[Steer]?, sharded: Bool, names: List[String], owners: Map[String, Channel[SubAsk]], placed: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) -> Placing {
+  var p = Placing(owners, placed, [], none)
+
+  // Grouped by node.
+  var order: List[String] = []
+  var groups: Map[String, List[String]] = {}
+  var cfgs: Map[String, Config] = {}
+  for n in names {
+    let s = resolve(cfg, box, sharded, n) catch e {
+      p.left.push(n)
+      p.failure = e
+      continue
+    }
+    if not groups.has(s.addr) {
+      order.push(s.addr)
+      cfgs[s.addr] = s.cfg
+    }
+    var g = groups[s.addr] ?? []
+    g.push(n)
+    groups[s.addr] = g
+  }
+
+  for addr in order {
+    let g = groups[addr] ?? []
+
+    match p.owners[addr] {
+      some(own) -> {
+        own.send(subscribing.Listen(g))
+        for n in g {
+          p.placed[n] = addr
+        }
+        continue
+      }
+      none -> {}
+    }
+
+    let opened = open_shard(cfgs[addr] ?? cfg, g, sharded) catch e {
+      for n in g {
+        p.left.push(n)
+      }
+      p.failure = e
+      continue
+    }
+    tell_moved(box, opened.why)
+    for n in opened.moved {
+      p.left.push(n)
+    }
+
+    match opened.conn {
+      some(c) -> {
+        let mine = without(g, opened.moved)
+        let own: Channel[SubAsk] = channel()
+        spawn shard_listener(c, mine, opened.rest, sharded, messages, own, hub, addr)
+        p.owners[addr] = own
+        for n in mine {
+          p.placed[n] = addr
+        }
+      }
+      none -> {}
+    }
+  }
+  p
+}
+
+// A new connection to a node, SSUBSCRIBE for each channel (one by one: in
+// a cluster, one SSUBSCRIBE takes channels of one slot only), and each
+// answer read.
+private fn open_shard(cfg: Config, names: List[String], sharded: Bool) -> Opened! {
+  let conn = cfg.open()?
+  let deadline = time.now_ms() + cfg.connect_timeout
+  for n in names {
+    // A failed send shows up as the read below failing.
+    send_shard(conn, verb_for(n, sharded, true), n) catch unsent {}
+  }
+  let got = conn.link.read(empty(), names.len(), deadline, true) catch e {
+    conn.link.shut()
+    return e
+  }
+
+  var moved: List[String] = []
+  var why = ""
+  for i in 0..names.len() {
+    match got.replies[i] {
+      ServerError(code, message) -> {
+        if code != "MOVED" {
+          conn.link.shut()
+          let _ = failure_of(code, message)?
+        }
+        moved.push(names[i])
+        why = "{code} {message}"
+      }
+      _ -> {}
+    }
+  }
+  if moved.len() == names.len() {
+    conn.link.shut()
+    return Opened(none, empty(), moved, why)
+  }
+  Opened(conn, got.rest, moved, why)
+}
+
+// SSUBSCRIBE for a sharded channel, PSUBSCRIBE for a pattern, else
+// SUBSCRIBE (and their UN... to stop).
+private fn verb_for(name: String, sharded: Bool, on: Bool) -> String {
+  let verb = if sharded { "SSUBSCRIBE" } else if is_pattern(name) { "PSUBSCRIBE" } else { "SUBSCRIBE" }
+  if on {
+    return verb
+  }
+  "{verb.slice(0, verb.len() - 9)}UNSUBSCRIBE"
+}
+
+private fn send_shard(conn: Conn, verb: String, name: String) -> ! {
+  conn.link.send(encode(as_bytes([verb, name])), 0)?
+}
+
+// A MOVED answer ("MOVED 3999 10.0.0.2:6379") tells the cluster's process.
+private fn tell_moved(box: Channel[Steer]?, why: String) {
+  if why == "" {
+    return
+  }
+  match box {
+    some(b) -> {
+      let sp = why.find(" ") ?? 0
+      match redirect_of(answers.ServerError(why.slice(0, sp), why.slice(sp + 1, why.len()))) {
+        some(rd) -> b.send(steering.Moved(rd.slot, rd.addr))
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+}
+
+private fn close_shards(owners: Map[String, Channel[SubAsk]]) {
+  for addr in owners.keys() {
+    match owners[addr] {
+      some(own) -> own.send(subscribing.Close)
+      none -> {}
+    }
+  }
+}
+
+// The hub: the subscriber's asks, and the channels its listeners lost,
+// placed again.
+private fn sharded_hub(cfg: Config, box: Channel[Steer]?, sharded: Bool, first_owners: Map[String, Channel[SubAsk]], first_where: Map[String, String], messages: Channel[Message], hub: Channel[HubAsk]) {
+  var owners = first_owners
+  var placed = first_where
+  var waiting: List[String] = []
+  var wait = 100
+
+  while true {
+    var got: HubAsk? = none
+    if waiting.len() > 0 {
+      got = hub.receive_within(wait).value()
+    } else {
+      got = hub.receive()
+    }
+
+    match got {
+      none -> {}
+      some(ask) -> {
+        match ask {
+          User(a) -> {
+            match a {
+              Listen(more) -> {
+                for n in more {
+                  waiting.push(n)
+                }
+              }
+              Unlisten(gone) -> {
+                waiting = without(waiting, gone)
+                for n in gone {
+                  match placed[n] {
+                    some(addr) -> {
+                      match owners[addr] {
+                        some(own) -> own.send(subscribing.Unlisten([n]))
+                        none -> {}
+                      }
+                      placed.remove(n)
+                    }
+                    none -> {}
+                  }
+                }
+              }
+              Close -> {
+                close_shards(owners)
+                messages.close()
+                return
+              }
+            }
+          }
+
+          Dropped(addr, names, ended, why) -> {
+            tell_moved(box, why)
+
+            // A node's listener gone: everything placed on it, even what
+            // was sent to it after it went, is placed again.
+            var lost = names
+            if ended {
+              owners.remove(addr)
+              lost = placed_on(placed, addr)
+            }
+            for n in lost {
+              if placed.has(n) {
+                placed.remove(n)
+                waiting.push(n)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if waiting.len() > 0 {
+      let p = place(cfg, box, sharded, waiting, owners, placed, messages, hub)
+      owners = p.owners
+      placed = p.placed
+      waiting = p.left
+      wait = if waiting.len() == 0 { 100 } else if wait < 2000 { wait * 2 } else { 2000 }
+    }
+  }
+}
+
+// One node's listener: its messages into the shared mailbox, and what it
+// can no longer hear back to the hub.
+private fn shard_listener(first: Conn, names: List[String], rest: Bytes, sharded: Bool, messages: Channel[Message], own: Channel[SubAsk], hub: Channel[HubAsk], addr: String) {
+  let conn = first
+  var listening = names
+  var buf = rest
+
+  // Channels whose SSUBSCRIBE answer hasn't come yet, in order.
+  var pending: List[String] = []
+
+  while true {
+    // What the hub asked for, without waiting.
+    while true {
+      match own.receive_within(0).value() {
+        none -> break
+        some(ask) -> {
+          match ask {
+            Listen(more) -> {
+              for n in more {
+                send_shard(conn, verb_for(n, sharded, true), n) catch e {}
+                pending.push(n)
+                listening.push(n)
+              }
+            }
+            Unlisten(gone) -> {
+              listening = without(listening, gone)
+              for n in gone {
+                send_shard(conn, verb_for(n, sharded, false), n) catch e {}
+              }
+            }
+            Close -> {
+              conn.link.shut()
+              return
+            }
+          }
+        }
+      }
+    }
+
+    // Whatever came, for a short while, so asks are seen soon.
+    var dropped = false
+    match conn.link.recv(time.now_ms() + 100) {
+      ok(got) -> {
+        match got {
+          some(chunk) -> buf = buf + chunk
+          none -> dropped = true
+        }
+      }
+      err(e) -> dropped = (e.fields["timeout"] ?? "") != "yes"
+    }
+
+    if dropped {
+      conn.link.shut()
+      hub.send(subscribing.Dropped(addr, listening, true, ""))
+      return
+    }
+
+    // Every whole reply that came.
+    var at = 0
+    while true {
+      match parse(buf, at) {
+        none -> break
+        some(p) -> {
+          at = p.next
+          match p.reply {
+            // An SSUBSCRIBE refused (its slot moved meanwhile).
+            ServerError(code, message) -> {
+              if pending.len() > 0 {
+                let n = pending[0]
+                pending = without_first(pending)
+                listening = without(listening, [n])
+                hub.send(subscribing.Dropped(addr, [n], false, "{code} {message}"))
+              }
+            }
+            _ -> {
+              let xs = p.reply.list()
+              let kind = if xs.len() > 1 { xs[0].text() ?? "" } else { "" }
+              if kind == "ssubscribe" or kind == "subscribe" or kind == "psubscribe" {
+                pending = without_first(pending)
+              } else if kind.ends_with("unsubscribe") {
+                // Not asked for: the server let it go (its slot moved).
+                let n = xs[1].text() ?? ""
+                if has_text(listening, n) {
+                  listening = without(listening, [n])
+                  hub.send(subscribing.Dropped(addr, [n], false, ""))
+                }
+              } else {
+                match as_message(p.reply) {
+                  some(m) -> messages.send(m)
+                  none -> {}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if at > 0 {
+      buf = buf.slice(at, buf.len())
+    }
+  }
+}
+
+private fn placed_on(placed: Map[String, String], addr: String) -> List[String] {
+  var out: List[String] = []
+  for n in placed.keys() {
+    if (placed[n] ?? "") == addr {
+      out.push(n)
+    }
+  }
+  out
+}
+
+private fn without_first(xs: List[String]) -> List[String] {
+  var out: List[String] = []
+  for i in 1..xs.len() {
+    out.push(xs[i])
+  }
+  out
+}

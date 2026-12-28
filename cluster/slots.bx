@@ -1,0 +1,272 @@
+/*
+  Hash slots: a key's slot, which node has it, and where the keys are in
+  a command.
+*/
+
+import connection.addresses.{host_port}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+import connection.settings.{Config}
+
+// Where each slot is: its master's address ("" for none), and each
+// master's replicas.
+type SlotMap {
+  slots: List[String]
+  replicas: Map[String, List[String]]
+}
+
+// Where each command's first key is: COMMAND's answer, by name ("get",
+// "xgroup|create").
+type KeyTable {
+  first: Map[String, Int]
+  last: Map[String, Int]
+  step: Map[String, Int]
+  movable: Map[String, Bool]
+  readonly: Map[String, Bool]
+}
+
+fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+fn any_master(map: List[String]) -> String {
+  for addr in map {
+    if addr != "" {
+      return addr
+    }
+  }
+  ""
+}
+
+fn distinct(map: List[String]) -> List[String] {
+  var seen: Map[String, Bool] = {}
+  var out: List[String] = []
+  for addr in map {
+    if addr != "" and not (seen[addr] ?? false) {
+      seen[addr] = true
+      out.push(addr)
+    }
+  }
+  out
+}
+
+// Where every slot is, from CLUSTER SLOTS: 16384 addresses ("" for a slot
+// no node serves).
+fn slot_map(c: Conn) -> SlotMap! {
+  let r = c.do(["CLUSTER", "SLOTS"])?
+  var map: List[String] = []
+  for i in 0..16384 {
+    map.push("")
+  }
+  var replicas: Map[String, List[String]] = {}
+
+  for range in r.list() {
+    let xs = range.list()
+    if xs.len() < 3 {
+      continue
+    }
+    let from = xs[0].int() ?? 0
+    let to = xs[1].int() ?? -1
+    let master = xs[2].list()
+    if master.len() < 2 {
+      continue
+    }
+    let addr = node_addr(c, master)
+    for slot in from..to + 1 {
+      if slot >= 0 and slot < 16384 {
+        map[slot] = addr
+      }
+    }
+
+    // The replicas come after the master.
+    var mine = replicas[addr] ?? []
+    for i in 3..xs.len() {
+      let replica = xs[i].list()
+      if replica.len() >= 2 {
+        let at = node_addr(c, replica)
+        if not has_text(mine, at) {
+          mine.push(at)
+        }
+      }
+    }
+    replicas[addr] = mine
+  }
+  SlotMap(map, replicas)
+}
+
+// A node's address from CLUSTER SLOTS ([host, port, ...]); an empty host
+// is the node we asked.
+private fn node_addr(c: Conn, node: List[Reply]) -> String {
+  let host = node[0].text() ?? ""
+  "{if host == "" { c.cfg.host } else { host }}:{node[1].int() ?? 6379}"
+}
+
+// Every command's first key position, from COMMAND (subcommands too, as
+// "xgroup|create", on Redis 7).
+fn key_table(c: Conn) -> KeyTable! {
+  var t = KeyTable({}, {}, {}, {}, {})
+  var todo = c.do(["COMMAND"])?.list()
+
+  while todo.len() > 0 {
+    var next: List[Reply] = []
+    for entry in todo {
+      let xs = entry.list()
+      if xs.len() < 6 {
+        continue
+      }
+      let name = (xs[0].text() ?? "").lower()
+      t.first[name] = xs[3].int() ?? 0
+      t.last[name] = xs[4].int() ?? 0
+      t.step[name] = xs[5].int() ?? 0
+      for f in xs[2].list() {
+        let flag = f.text() ?? ""
+        if flag == "movablekeys" {
+          t.movable[name] = true
+        }
+        if flag == "readonly" {
+          t.readonly[name] = true
+        }
+      }
+      if xs.len() > 9 {
+        for sub in xs[9].list() {
+          next.push(sub)
+        }
+      }
+    }
+    todo = next
+  }
+  t
+}
+
+// The index of a command's first key: -1 for none, -2 when only the server
+// can say (COMMAND GETKEYS).
+fn key_index(args: List[Bytes], t: KeyTable) -> Int {
+  if args.len() < 2 {
+    return -1
+  }
+  let name = (args[0].to_string() ?? "").lower()
+
+  // Scripts and functions: the key count comes first.
+  if name == "eval" or name == "evalsha" or name == "eval_ro" or name == "evalsha_ro" or name == "fcall" or name == "fcall_ro" {
+    let n = (args[2].to_string() ?? "0").to_int() ?? 0
+    return if n > 0 and args.len() > 3 { 3 } else { -1 }
+  }
+
+  // Keys only the server can find (ZUNIONSTORE's after its count, XREAD's
+  // after STREAMS) go first: the table's first key may not be all of them.
+  let key = command_key(args, t)
+  if t.movable[key] ?? false {
+    return -2
+  }
+  let at = t.first[key] ?? 0
+  if at > 0 and at < args.len() {
+    return at
+  }
+  -1
+}
+
+// The slots of a command's keys (none for a command without keys; a key
+// only the server can find isn't counted).
+fn key_slots(args: List[Bytes], t: KeyTable) -> List[Int] {
+  var out: List[Int] = []
+  for i in key_positions(args, t) {
+    out.push(hash_slot(args[i]))
+  }
+  out
+}
+
+// Where a command's keys are among its arguments.
+fn key_positions(args: List[Bytes], t: KeyTable) -> List[Int] {
+  var out: List[Int] = []
+  let name = (args[0].to_string() ?? "").lower()
+
+  var from = 0
+  var to = -1
+  var step = 1
+  if name == "eval" or name == "evalsha" or name == "eval_ro" or name == "evalsha_ro" or name == "fcall" or name == "fcall_ro" {
+    if args.len() > 2 {
+      from = 3
+      to = 2 + ((args[2].to_string() ?? "0").to_int() ?? 0)
+    }
+  } else {
+    let key = command_key(args, t)
+    from = t.first[key] ?? 0
+    let last = t.last[key] ?? 0
+    to = if last < 0 { args.len() + last } else { last }
+    step = t.step[key] ?? 1
+  }
+
+  if from < 1 or step < 1 {
+    return out
+  }
+  var i = from
+  while i <= to and i < args.len() {
+    out.push(i)
+    i += step
+  }
+  out
+}
+
+// A command's name in the key table: "object|encoding" for a subcommand
+// the table lists, else "get".
+fn command_key(args: List[Bytes], t: KeyTable) -> String {
+  let name = (args[0].to_string() ?? "").lower()
+  if args.len() > 1 {
+    let sub = "{name}|{(args[1].to_string() ?? "").lower()}"
+    if t.first.has(sub) {
+      return sub
+    }
+  }
+  name
+}
+
+// The hash slot of a key: CRC16 (XMODEM) of the key, or of its {tag} when
+// it has one, modulo 16384.
+fn hash_slot(key: Bytes) -> Int {
+  var from = 0
+  var to = key.len()
+  match key.find("\{".to_bytes()) {
+    some(open) -> {
+      match key.slice(open + 1, key.len()).find("\}".to_bytes()) {
+        some(close) -> {
+          if close > 0 {
+            from = open + 1
+            to = open + 1 + close
+          }
+        }
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+
+  var crc = 0
+  for i in from..to {
+    crc = crc ^ (key.byte(i) << 8)
+    for bit in 0..8 {
+      crc = if (crc & 32768) != 0 { ((crc << 1) ^ 4129) & 65535 } else { (crc << 1) & 65535 }
+    }
+  }
+  crc % 16384
+}
+
+// The slot map, read again from the node at `addr` (on a connection of
+// its own, closed after).
+fn fresh_map(cfg: Config, addr: String) -> SlotMap! {
+  let hp = host_port(addr, 6379)?
+  var c = cfg
+  c.host = hp.host
+  c.port = hp.port
+  let conn = c.open()?
+  let map = slot_map(conn) catch e {
+    conn.close()
+    return e
+  }
+  conn.close()
+  map
+}

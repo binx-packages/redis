@@ -1,0 +1,126 @@
+/*
+  Sorted sets: members in the order of their scores.
+*/
+
+import commands.words.{as_bytes, prefixed, seconds, wait_for}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+
+// A sorted-set member and its score.
+type Scored {
+  member: String
+  score: Float
+}
+
+extend Conn {
+  // Adds or updates members with their scores: how many were new.
+  fn zadd(self, key: String, scores: Map[String, Float]) -> Int! {
+    var args = ["ZADD", key]
+    for m in scores.keys() {
+      let s = scores[m] ?? 0.0
+      args.push("{s}")
+      args.push(m)
+    }
+    self.do(args)?.int() ?? 0
+  }
+
+  // A member's score: none when it isn't there.
+  fn zscore(self, key: String, member: String) -> Float?! {
+    self.do(["ZSCORE", key, member])?.float()
+  }
+
+  // Adds `by` to a member's score and gives the new one.
+  fn zincr(self, key: String, member: String, by: Float) -> Float! {
+    self.do(["ZINCRBY", key, "{by}", member])?.float() ?? 0.0
+  }
+
+  // Members by rank, `from` to `to` (0 is the lowest score, -1 the
+  // highest), with their scores.
+  fn zrange(self, key: String, from: Int, to: Int) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, "{from}", "{to}", "WITHSCORES"])?)
+  }
+
+  // Members by rank from the highest score.
+  fn zrevrange(self, key: String, from: Int, to: Int) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, "{from}", "{to}", "REV", "WITHSCORES"])?)
+  }
+
+  // Members with a score from `min` to `max`, both included.
+  fn zrange_by_score(self, key: String, min: Float, max: Float) -> List[Scored]! {
+    scored(self.do(["ZRANGE", key, score_text(min), score_text(max), "BYSCORE", "WITHSCORES"])?)
+  }
+
+  // A member's rank from the lowest score (0 first): none when absent.
+  fn zrank(self, key: String, member: String) -> Int?! {
+    self.do(["ZRANK", key, member])?.int()
+  }
+
+  // Removes members: how many were there.
+  fn zrem(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["ZREM", key], members))?.int() ?? 0
+  }
+
+  // The number of members.
+  fn zcard(self, key: String) -> Int! {
+    self.do(["ZCARD", key])?.int() ?? 0
+  }
+
+  // How many members have a score from `min` to `max`.
+  fn zcount(self, key: String, min: Float, max: Float) -> Int! {
+    self.do(["ZCOUNT", key, score_text(min), score_text(max)])?.int() ?? 0
+  }
+
+  // Takes the `n` members with the lowest scores.
+  fn zpopmin(self, key: String, n: Int) -> List[Scored]! {
+    scored(self.do(["ZPOPMIN", key, "{n}"])?)
+  }
+
+  // Takes the `n` members with the highest scores.
+  fn zpopmax(self, key: String, n: Int) -> List[Scored]! {
+    scored(self.do(["ZPOPMAX", key, "{n}"])?)
+  }
+
+  // Waits up to `ms` (0: for ever) for the lowest member of any of `keys`.
+  fn bzpopmin(self, keys: List[String], ms: Int) -> Scored?! {
+    var args = prefixed(["BZPOPMIN"], keys)
+    args.push(seconds(ms))
+
+    let r = self.call(as_bytes(args), wait_for(ms))?
+    if r.is_nil() {
+      return none
+    }
+    let xs = r.list()
+    Scored(xs[1].text() ?? "", xs[2].float() ?? 0.0)
+  }
+}
+
+private fn score_text(x: Float) -> String {
+  if x == 1.0 / 0.0 {
+    return "+inf"
+  }
+  if x == -1.0 / 0.0 {
+    return "-inf"
+  }
+  "{x}"
+}
+
+private fn scored(r: Reply) -> List[Scored] {
+  var out: List[Scored] = []
+  let xs = r.list()
+
+  // RESP3 answers pairs as small arrays; RESP2 as one flat array.
+  if xs.len() > 0 and xs[0].list().len() == 2 {
+    for p in xs {
+      let pair = p.list()
+      out.push(Scored(pair[0].text() ?? "", pair[1].float() ?? 0.0))
+    }
+    return out
+  }
+
+  var i = 0
+  while i + 1 < xs.len() {
+    out.push(Scored(xs[i].text() ?? "", xs[i + 1].float() ?? 0.0))
+    i += 2
+  }
+  out
+}

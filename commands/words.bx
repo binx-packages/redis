@@ -1,0 +1,45 @@
+/*
+  Small pieces of commands: arguments, and the times of the ones that
+  wait.
+*/
+
+fn as_bytes(args: List[String]) -> List[Bytes] {
+  var out: List[Bytes] = []
+  for a in args {
+    out.push(a.to_bytes())
+  }
+  out
+}
+
+fn prefixed(start: List[String], rest: List[String]) -> List[String] {
+  var out = start
+  for r in rest {
+    out.push(r)
+  }
+  out
+}
+
+// Milliseconds as the seconds blocking commands take ("1.5"; "0" waits
+// for ever).
+fn seconds(ms: Int) -> String {
+  if ms <= 0 {
+    return "0"
+  }
+  let whole = ms / 1000
+  let part = ms % 1000
+  if part == 0 {
+    return "{whole}"
+  }
+  let digits = "{1000 + part}".slice(1, 4)
+  "{whole}.{digits}"
+}
+
+// How much longer than the usual time limit a blocking command may take:
+// its own wait, and a second for the answer to travel. A wait for ever
+// waits for ever.
+fn wait_for(ms: Int) -> Int {
+  if ms <= 0 {
+    return 0 - 1
+  }
+  ms + 1000
+}

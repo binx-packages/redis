@@ -1,0 +1,152 @@
+/*
+  What an address says of a connection, and how to open it.
+*/
+
+import net
+import time
+import tls
+import connection.addresses.{host_port}
+import connection.connections.{Conn}
+import connection.links.{Link, login}
+
+// What a connection is opened with.
+type Config {
+  host: String
+  port: Int
+  user: String
+  password: String
+  db: Int
+  tls: Bool
+  ca_file: String
+  cert: String
+  key: String
+  connect_timeout: Int
+  timeout: Int
+  client_name: String
+  protocol: Int
+
+  // Sentinel: where to ask, and the master's name ("" for none).
+  sentinels: List[String]
+  master: String
+  sentinel_user: String
+  sentinel_password: String
+
+  // Cluster: read-only commands go to a master's replicas.
+  replicas: Bool
+
+  // This connection reads from a replica (READONLY after logging in).
+  readonly: Bool
+
+  // Client-side caching: the id of the connection that hears which keys
+  // changed (CLIENT TRACKING ON REDIRECT after logging in); 0 for none.
+  track: Int
+
+  // Opens a connection with these settings, and logs in.
+  fn open(self) -> Conn! {
+    if self.master != "" {
+      return self.open_through_sentinel()
+    }
+    self.open_at(self.host, self.port)
+  }
+
+  private fn open_at(self, host: String, port: Int) -> Conn! {
+    let deadline = time.now_ms() + self.connect_timeout
+    let link = self.reach(host, port)?
+
+    var cfg = self
+    cfg.host = host
+    cfg.port = port
+
+    let c = Conn(link, cfg, "", 3, -1, none)
+    let ready = login(c, deadline) catch e {
+      link.shut()
+      return e
+    }
+    ready
+  }
+
+  // Asks each sentinel in turn where the master is, connects there, and
+  // checks it really is the master (ROLE): during a failover a sentinel
+  // can still name the old one for a moment.
+  private fn open_through_sentinel(self) -> Conn! {
+    var last = "no sentinel was given"
+
+    for addr in self.sentinels {
+      let hp = host_port(addr, 26379) catch e {
+        last = e.message
+        continue
+      }
+
+      var sc = self
+      sc.master = ""
+      sc.user = self.sentinel_user
+      sc.password = self.sentinel_password
+      sc.db = 0
+
+      let s = sc.open_at(hp.host, hp.port) catch e {
+        last = e.message
+        continue
+      }
+
+      let found = s.do(["SENTINEL", "get-master-addr-by-name", self.master]) catch e {
+        s.close()
+        last = e.message
+        continue
+      }
+      s.close()
+
+      let xs = found.strings()
+      if xs.len() != 2 {
+        last = "sentinel {addr} doesn't know a master named {self.master}"
+        continue
+      }
+
+      var mc = self
+      mc.master = ""
+      let m = mc.open_at(xs[0], xs[1].to_int() ?? 6379) catch e {
+        last = e.message
+        continue
+      }
+
+      let role = m.do(["ROLE"]) catch e {
+        m.close()
+        last = e.message
+        continue
+      }
+      let first = role.list()
+      if first.len() == 0 or (first[0].text() ?? "") != "master" {
+        m.close()
+        last = "{xs[0]}:{xs[1]} isn't the master yet (a failover is under way)"
+        continue
+      }
+
+      var named = m
+      named.cfg.sentinels = self.sentinels
+      named.cfg.master = self.master
+      return named
+    }
+
+    Unavailable("redis: no sentinel could give the master {self.master}: {last}")
+  }
+
+  // The socket, plain or TLS, within connect_timeout.
+  private fn reach(self, host: String, port: Int) -> Link! {
+    let tcp = net.connect_within(host, port, self.connect_timeout) catch e {
+      return Unavailable("redis: can't reach {host}:{port}: {e.message}")
+    }
+
+    if not self.tls {
+      return links.Plain(tcp)
+    }
+
+    var client = tls.client()
+    client.ca_file = self.ca_file
+    client.cert = self.cert
+    client.key = self.key
+
+    let secure = tls.upgrade_using(tcp, host, client, time.now_ms() + self.connect_timeout) catch e {
+      return Unavailable("redis: TLS with {host}:{port} failed: {e.message}")
+    }
+    links.Secure(secure)
+  }
+}

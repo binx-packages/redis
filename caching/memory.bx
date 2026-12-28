@@ -1,0 +1,129 @@
+/*
+  The answers held, by the keys they were read from.
+*/
+
+import cluster.slots.{KeyTable, command_key, has_text, key_positions}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+import pubsub.subscribing.{without}
+
+// The connections of one round of tracking.
+type Tracked {
+  pool: Conn
+  inval: Conn
+  round: Int
+}
+
+// A fetch on its way: its answer's name, its keys, and whether one of
+// them changed meanwhile.
+type Fetch {
+  answer: String
+  keys: List[String]
+  stale: Bool
+}
+
+// The answers held, oldest first.
+type Memory {
+  answers: Map[String, Reply]
+  keys_of: Map[String, List[String]]
+  by_key: Map[String, List[String]]
+  order: List[String]
+  head: Int
+  max: Int
+
+  var fn put(self, a: String, keys: List[String], v: Reply) {
+    if not self.answers.has(a) {
+      self.order.push(a)
+    }
+    self.answers[a] = v
+    self.keys_of[a] = keys
+    for k in keys {
+      var holders = self.by_key[k] ?? []
+      if not has_text(holders, a) {
+        holders.push(a)
+      }
+      self.by_key[k] = holders
+    }
+
+    // Over the limit: the oldest answers go.
+    while self.answers.len() > self.max {
+      let old = self.order[self.head]
+      self.head += 1
+      self.forget(old)
+    }
+
+    // The order list, without what's gone, once it holds mostly that.
+    if self.head > self.max {
+      var kept: List[String] = []
+      for i in self.head..self.order.len() {
+        kept.push(self.order[i])
+      }
+      self.order = kept
+      self.head = 0
+    }
+  }
+
+  var fn forget(self, a: String) {
+    for k in self.keys_of[a] ?? [] {
+      let left = without(self.by_key[k] ?? [], [a])
+      if left.len() == 0 {
+        self.by_key.remove(k)
+      } else {
+        self.by_key[k] = left
+      }
+    }
+    self.answers.remove(a)
+    self.keys_of.remove(a)
+  }
+
+  // A key changed: every answer that read it goes.
+  var fn changed(self, k: String) {
+    for a in self.by_key[k] ?? [] {
+      self.forget(a)
+    }
+  }
+
+  var fn clear(self) {
+    self.answers = {}
+    self.keys_of = {}
+    self.by_key = {}
+    self.order = []
+    self.head = 0
+  }
+}
+
+// Commands never cached, though they only read: their answer changes by
+// itself (time passing, chance) or isn't the keys' content.
+let NEVER_CACHED = ["ttl", "pttl", "expiretime", "pexpiretime", "srandmember", "hrandfield", "zrandmember", "touch", "object", "memory", "eval_ro", "evalsha_ro", "fcall_ro", "dump"]
+
+// The keys a command reads, when its answer can be cached: none when it
+// can't.
+fn cacheable(args: List[Bytes], t: KeyTable) -> List[String]? {
+  let name = (args[0].to_string() ?? "").lower()
+  let key = command_key(args, t)
+  if not (t.readonly[key] ?? false) or (t.movable[key] ?? false) or has_text(NEVER_CACHED, name) {
+    return none
+  }
+
+  var out: List[String] = []
+  for i in key_positions(args, t) {
+    match args[i].to_string() {
+      some(k) -> out.push(k)
+      // A key that isn't text: the server's news couldn't name it.
+      none -> return none
+    }
+  }
+  if out.len() == 0 {
+    return none
+  }
+  out
+}
+
+// An answer's name: each argument's length and bytes.
+fn answer_name(args: List[Bytes]) -> String {
+  var parts: List[String] = []
+  for a in args {
+    parts.push("{a.len()}:{a.hex()}")
+  }
+  parts.join(" ")
+}

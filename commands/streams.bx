@@ -1,0 +1,180 @@
+/*
+  Streams: adding, reading, consumer groups.
+*/
+
+import commands.words.{as_bytes, prefixed, wait_for}
+import connection.answers.{Reply}
+import connection.connections.{Conn}
+
+// A stream entry.
+type Entry {
+  id: String
+  fields: Map[String, String]
+}
+
+// An entry taken by a consumer of a group and not yet acknowledged.
+type Pending {
+  id: String
+  consumer: String
+  idle_ms: Int
+  deliveries: Int
+}
+
+// What xautoclaim took, and where to continue.
+type Claimed {
+  next: String
+  entries: List[Entry]
+}
+
+extend Conn {
+  // Adds an entry to a stream: its id ("1718000000000-0"). `id` is "*" for
+  // one the server makes. `max_len` > 0 keeps the stream to about that
+  // many entries (MAXLEN ~), so it never grows without end.
+  fn xadd(self, key: String, id: String, fields: Map[String, String], max_len: Int) -> String! {
+    var args = ["XADD", key]
+    if max_len > 0 {
+      args.push("MAXLEN")
+      args.push("~")
+      args.push("{max_len}")
+    }
+    args.push(id)
+    for k in fields.keys() {
+      let v = fields[k] ?? ""
+      args.push(k)
+      args.push(v)
+    }
+    self.do(args)?.text() ?? ""
+  }
+
+  // The number of entries in a stream.
+  fn xlen(self, key: String) -> Int! {
+    self.do(["XLEN", key])?.int() ?? 0
+  }
+
+  // Entries from `from` to `to` ("-" and "+" for the ends), at most
+  // `count` (0: all).
+  fn xrange(self, key: String, from: String, to: String, count: Int) -> List[Entry]! {
+    var args = ["XRANGE", key, from, to]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    entries(self.do(args)?)
+  }
+
+  // Removes entries by id: how many existed.
+  fn xdel(self, key: String, ids: List[String]) -> Int! {
+    self.do(prefixed(["XDEL", key], ids))?.int() ?? 0
+  }
+
+  // Keeps about the newest `max_len` entries: how many were removed.
+  fn xtrim(self, key: String, max_len: Int) -> Int! {
+    self.do(["XTRIM", key, "MAXLEN", "~", "{max_len}"])?.int() ?? 0
+  }
+
+  // Reads entries after `after` (an id, or "$" for only new ones) from
+  // one stream, waiting up to `ms` for some (0: don't wait; -1: for
+  // ever).
+  fn xread(self, key: String, after: String, count: Int, ms: Int) -> List[Entry]! {
+    var args = ["XREAD"]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    if ms != 0 {
+      args.push("BLOCK")
+      args.push(if ms < 0 { "0" } else { "{ms}" })
+    }
+    args.push("STREAMS")
+    args.push(key)
+    args.push(after)
+
+    let r = self.call(as_bytes(args), if ms != 0 { wait_for(if ms < 0 { 0 } else { ms }) } else { 0 })?
+    first_stream(r)
+  }
+
+  // Creates a consumer group reading `key` from `from` ("$": only new
+  // entries; "0": from the start), creating the stream if needed. A group
+  // that already exists is left as it is.
+  fn xgroup_create(self, key: String, group: String, from: String) -> ! {
+    self.do(["XGROUP", "CREATE", key, group, from, "MKSTREAM"]) catch e {
+      if (e.fields["code"] ?? "") == "BUSYGROUP" {
+        return
+      }
+      return e
+    }
+  }
+
+  // Reads entries for `consumer` of `group`: ">" for ones no consumer has
+  // had yet, or "0" for this consumer's own pending ones (after a crash).
+  // Waits up to `ms` (0: don't wait; -1: for ever).
+  fn xreadgroup(self, key: String, group: String, consumer: String, after: String, count: Int, ms: Int) -> List[Entry]! {
+    var args = ["XREADGROUP", "GROUP", group, consumer]
+    if count > 0 {
+      args.push("COUNT")
+      args.push("{count}")
+    }
+    if ms != 0 {
+      args.push("BLOCK")
+      args.push(if ms < 0 { "0" } else { "{ms}" })
+    }
+    args.push("STREAMS")
+    args.push(key)
+    args.push(after)
+
+    let r = self.call(as_bytes(args), if ms != 0 { wait_for(if ms < 0 { 0 } else { ms }) } else { 0 })?
+    first_stream(r)
+  }
+
+  // Marks entries as done for `group`: how many were pending.
+  fn xack(self, key: String, group: String, ids: List[String]) -> Int! {
+    self.do(prefixed(["XACK", key, group], ids))?.int() ?? 0
+  }
+
+  // Entries of `group` taken but never acknowledged, at most `count`.
+  fn xpending(self, key: String, group: String, count: Int) -> List[Pending]! {
+    let r = self.do(["XPENDING", key, group, "-", "+", "{count}"])?
+    var out: List[Pending] = []
+    for p in r.list() {
+      let xs = p.list()
+      out.push(Pending(xs[0].text() ?? "", xs[1].text() ?? "", xs[2].int() ?? 0, xs[3].int() ?? 0))
+    }
+    out
+  }
+
+  // Takes over entries idle for at least `min_idle` ms, for `consumer`
+  // (XAUTOCLAIM, Redis 6.2): the entries, and where to continue ("0-0"
+  // when done). The way to pick up the work of a consumer that crashed.
+  fn xautoclaim(self, key: String, group: String, consumer: String, min_idle: Int, from: String, count: Int) -> Claimed! {
+    let r = self.do(["XAUTOCLAIM", key, group, consumer, "{min_idle}", from, "COUNT", "{count}"])?
+    let xs = r.list()
+    Claimed(xs[0].text() ?? "0-0", entries(xs[1]))
+  }
+
+  // Takes over the given entries, idle for at least `min_idle` ms.
+  fn xclaim(self, key: String, group: String, consumer: String, min_idle: Int, ids: List[String]) -> List[Entry]! {
+    entries(self.do(prefixed(["XCLAIM", key, group, consumer, "{min_idle}"], ids))?)
+  }
+}
+
+private fn entries(r: Reply) -> List[Entry] {
+  var out: List[Entry] = []
+  for e in r.list() {
+    let xs = e.list()
+    if xs.len() < 2 {
+      continue
+    }
+    out.push(Entry(xs[0].text() ?? "", xs[1].string_map()))
+  }
+  out
+}
+
+// XREAD's answer for one stream: [[key, entries]] (RESP2), or
+// {key: entries} (RESP3); none when nothing came.
+private fn first_stream(r: Reply) -> List[Entry] {
+  match r {
+    Pairs(xs) -> if xs.len() > 1 { entries(xs[1]) } else { [] }
+    Items(xs) -> if xs.len() > 0 and xs[0].list().len() > 1 { entries(xs[0].list()[1]) } else { [] }
+    _ -> []
+  }
+}

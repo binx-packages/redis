@@ -1,0 +1,43 @@
+/*
+  Sets.
+*/
+
+import commands.words.{prefixed}
+import connection.connections.{Conn}
+
+extend Conn {
+  // Adds members to a set: how many were new.
+  fn sadd(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["SADD", key], members))?.int() ?? 0
+  }
+
+  // Removes members of a set: how many were there.
+  fn srem(self, key: String, members: List[String]) -> Int! {
+    self.do(prefixed(["SREM", key], members))?.int() ?? 0
+  }
+
+  // Every member of a set.
+  fn smembers(self, key: String) -> List[String]! {
+    self.do(["SMEMBERS", key])?.strings()
+  }
+
+  // True when `member` is in the set.
+  fn sismember(self, key: String, member: String) -> Bool! {
+    self.do(["SISMEMBER", key, member])?.bool()
+  }
+
+  // The number of members of a set.
+  fn scard(self, key: String) -> Int! {
+    self.do(["SCARD", key])?.int() ?? 0
+  }
+
+  // Members in every one of the sets.
+  fn sinter(self, keys: List[String]) -> List[String]! {
+    self.do(prefixed(["SINTER"], keys))?.strings()
+  }
+
+  // Members in any of the sets.
+  fn sunion(self, keys: List[String]) -> List[String]! {
+    self.do(prefixed(["SUNION"], keys))?.strings()
+  }
+}

@@ -1,0 +1,199 @@
+/*
+  A pool: one process lending connections to many.
+*/
+
+import process
+import connection.addresses.{parse_url}
+import connection.connections.{Conn}
+import connection.settings.{Config}
+import connection.{links}
+
+/*
+  A pool: up to `size` connections to `url`, shared by every process. It's
+  a Conn, so the code is the same with or without one:
+
+    let r = redis.pool(url, 10)
+    spawn handle(r, request)          // each process uses it as usual
+
+  Each call borrows a connection and gives it back when done; a process
+  waits while all are busy. One that comes back broken (a timeout, a
+  closed socket, READONLY after a failover) is closed and replaced, and
+  one held by a process that crashes is closed, so no connection is ever
+  lost. With a sentinel address the new ones go to the current master.
+
+  One connection opens at once, so a wrong address fails here; the others
+  open when they're needed.
+*/
+fn pool(url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("redis: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = parse_url(url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, first.cfg, size, first)
+
+  Conn(links.Pooled(box), first.cfg, first.version, first.protocol, -1, none)
+}
+
+// What the pool's process is asked.
+enum Ask {
+  // A process wants a connection: send it to `reply`. `who` is watched, so
+  // a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process)
+
+  // Connection `id` comes back; `healthy` when it can be lent again.
+  Give(id: Int, healthy: Bool)
+
+  // The process that had connection `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// A process waiting for a connection.
+type Waiter {
+  reply: Channel[Conn!]
+  who: Process
+}
+
+// The pool's process: owns every connection, and lends them one at a time.
+fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  // Opened by whoever asked for the pool: the pool's from now on.
+  let _ = first.link.keep()
+  var idle: Map[Int, Conn] = {0: first}
+  var lent: Map[Int, Conn] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var count = 1
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Unavailable("redis: the pool is closed"))
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+
+      Give(id, healthy) -> {
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            // The pool's again: stopping the process that had it doesn't
+            // close it. (Not if that happened already: then it's gone.)
+            if healthy and not closed and c.link.keep() {
+              idle[id] = c
+            } else {
+              c.link.shut()
+              count -= 1
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Lost(id) -> {
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            c.link.shut()
+            count -= 1
+          }
+          none -> {}
+        }
+      }
+
+      Shut -> {
+        closed = true
+
+        for c in idle.values() {
+          c.link.shut()
+        }
+        idle = {}
+
+        for w in waiting.values() {
+          w.reply.send(Unavailable("redis: the pool is closed"))
+        }
+        waiting = {}
+      }
+    }
+
+    // Serve whoever waits, oldest first, while a connection is idle or
+    // there's room to open one.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? Waiter(channel(), process.current())
+
+      if w.who.ended() {
+        waiting.remove(wid)
+        continue
+      }
+
+      var conn: Conn? = none
+
+      if idle.len() > 0 {
+        let oldest = idle.keys()[0]
+        conn = idle[oldest]
+        idle.remove(oldest)
+
+      } else if count < size {
+        match cfg.open() {
+          ok(c) -> {
+            conn = c
+            count += 1
+          }
+          err(e) -> {
+            waiting.remove(wid)
+            w.reply.send(e)
+            continue
+          }
+        }
+      }
+
+      match conn {
+        none -> break
+        some(c) -> {
+          waiting.remove(wid)
+          serial += 1
+
+          var lend = c
+          lend.lent = serial
+
+          lent[serial] = c
+          guards[serial] = spawn guard(w.who, serial, box)
+          w.reply.send(lend)
+        }
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding the connection.
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+// Asks the pool for a connection, and waits for it.
+fn borrow(box: Channel[Ask]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Take(reply, process.current()))
+  // The pool always answers (it never closes its mailbox).
+  reply.receive() ?? Unavailable("redis: the pool is closed")
+}
