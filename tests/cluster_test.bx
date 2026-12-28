@@ -1,10 +1,10 @@
-// A Redis Cluster: three masters, started by ./test.sh on 127.0.0.1:46391,
-// 46392 and 46393 (password "secret").
+// A Redis Cluster: three masters, started by ./test.sh on 127.0.0.1:16391,
+// 16392 and 16393 (password "secret").
 
 import redis
 import time
 
-let NODES = ["redis://:secret@127.0.0.1:46391", "redis://:secret@127.0.0.1:46392"]
+let NODES = ["redis://:secret@127.0.0.1:16391", "redis://:secret@127.0.0.1:16392"]
 
 fn cluster() -> redis.Conn {
   match redis.cluster(NODES, 3) {
@@ -41,8 +41,8 @@ fn text_of(r: redis.Reply!) -> String {
 
 // The port of the master holding `key`, as the cluster says.
 fn owner(key: String) -> Int! {
-  let slot = node(46391).do(["CLUSTER", "KEYSLOT", key])?.int() ?? 0
-  for range in node(46391).do(["CLUSTER", "SLOTS"])?.list() {
+  let slot = node(16391).do(["CLUSTER", "KEYSLOT", key])?.int() ?? 0
+  for range in node(16391).do(["CLUSTER", "SLOTS"])?.list() {
     let xs = range.list()
     if slot >= (xs[0].int() ?? 0) and slot <= (xs[1].int() ?? 0) {
       return xs[2].list()[1].int() ?? 0
@@ -173,7 +173,7 @@ fn test_a_slot_moves() -> ! {
   r.set("other:\{montreal\}", "still here")?
 
   let from = owner(key)?
-  let to = if from == 46391 { 46392 } else { 46391 }
+  let to = if from == 16391 { 16392 } else { 16391 }
   let a = node(from)
   let b = node(to)
   let slot = "{a.do(["CLUSTER", "KEYSLOT", key])?.int() ?? 0}"
@@ -206,7 +206,7 @@ fn test_a_slot_moves() -> ! {
   // Moved for good: every master learns the new owner. (After a while, so
   // the MOVED that follows reads the whole map again.)
   time.sleep(600)
-  for port in [46391, 46392, 46393] {
+  for port in [16391, 16392, 16393] {
     node(port).do(["CLUSTER", "SETSLOT", slot, "NODE", to_id])?
   }
   assert_eq(r.get(key)? ?? "", "before")
@@ -237,17 +237,17 @@ fn test_cluster_failures() -> ! {
   }
 
   // The first node is down: the next one answers.
-  let r = redis.cluster(["redis://:secret@127.0.0.1:1", "redis://:secret@127.0.0.1:46393"], 2)?
+  let r = redis.cluster(["redis://:secret@127.0.0.1:1", "redis://:secret@127.0.0.1:16393"], 2)?
   assert_eq(r.ping()?, "PONG")
 
   // A plain server isn't a cluster.
-  match redis.cluster(["redis://:secret@127.0.0.1:56379"], 2) {
+  match redis.cluster(["redis://:secret@127.0.0.1:16379"], 2) {
     ok(_) -> panic("a plain server taken for a cluster")
     err(e) -> assert(e.message.contains("cluster support disabled"))
   }
 
   // Not allowed to read the command table.
-  match redis.cluster(["redis://reader:reader@127.0.0.1:56379"], 2) {
+  match redis.cluster(["redis://reader:reader@127.0.0.1:16379"], 2) {
     ok(_) -> panic("no permission")
     err(e) -> assert(e.message.starts_with("redis: no node of the cluster answered"))
   }
@@ -302,7 +302,7 @@ fn synced(port: Int, key: String) -> ! {
 }
 
 fn test_reads_from_replicas() -> ! {
-  let r = match redis.cluster(["redis://:secret@127.0.0.1:46391?read_from_replicas=yes"], 2) {
+  let r = match redis.cluster(["redis://:secret@127.0.0.1:16391?read_from_replicas=yes"], 2) {
     err(e) -> panic(e.message)
     ok(c) -> c
   }
@@ -381,13 +381,13 @@ fn test_sharded_channels_on_every_node() -> ! {
   assert(heard(r, sub, ch, "before")?)
 
   let from = owner(ch)?
-  let to = if from == 46391 { 46392 } else { 46391 }
+  let to = if from == 16391 { 16392 } else { 16391 }
   let slot = "{node(from).do(["CLUSTER", "KEYSLOT", ch])?.int() ?? 0}"
   let to_id = node(to).do(["CLUSTER", "MYID"])?.text() ?? ""
   let from_id = node(from).do(["CLUSTER", "MYID"])?.text() ?? ""
   node(to).do(["CLUSTER", "SETSLOT", slot, "IMPORTING", from_id])?
   node(from).do(["CLUSTER", "SETSLOT", slot, "MIGRATING", to_id])?
-  for port in [46391, 46392, 46393] {
+  for port in [16391, 16392, 16393] {
     node(port).do(["CLUSTER", "SETSLOT", slot, "NODE", to_id])?
   }
   assert(heard(r, sub, ch, "after")?)

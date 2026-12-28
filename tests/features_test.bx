@@ -5,7 +5,7 @@ import process
 import redis
 import time
 
-let URL = "redis://:secret@127.0.0.1:56379/0"
+let URL = "redis://:secret@127.0.0.1:16379/0"
 
 fn conn() -> redis.Conn {
   match redis.connect(URL) {
@@ -346,7 +346,7 @@ fn test_pub_sub() -> ! {
   }
 
   // A refused subscription fails at once.
-  match redis.subscribe("redis://reader:reader@127.0.0.1:56379", ["news"]) {
+  match redis.subscribe("redis://reader:reader@127.0.0.1:16379", ["news"]) {
     ok(_) -> panic("a subscription without permission")
     err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
   }
@@ -453,17 +453,17 @@ fn slow_call(pool: redis.Conn, done: Channel[Int]) {
 // ------------------------------------------------------------ sentinel
 
 fn test_sentinel() -> ! {
-  let m = redis.sentinel(["127.0.0.1:1", "127.0.0.1:56381"], "shop", "redis://:secret@/0")?
+  let m = redis.sentinel(["127.0.0.1:1", "127.0.0.1:16381"], "shop", "redis://:secret@/0")?
   m.set("via", "sentinel")?
   assert_eq(m.get("via")? ?? "", "sentinel")
   m.close()
 
-  let pool = redis.sentinel_pool(["127.0.0.1:56381"], "shop", "redis://:secret@/0?timeout=2000", 2)?
+  let pool = redis.sentinel_pool(["127.0.0.1:16381"], "shop", "redis://:secret@/0?timeout=2000", 2)?
   assert_eq(pool.get("via")? ?? "", "sentinel")
   pool.close()
 
   // A master name the sentinels don't know.
-  match redis.sentinel(["127.0.0.1:56381"], "nope", "redis://:secret@/0") {
+  match redis.sentinel(["127.0.0.1:16381"], "nope", "redis://:secret@/0") {
     ok(_) -> panic("an unknown master was found")
     err(e) -> assert(e.message.contains("doesn't know a master named nope"))
   }
@@ -475,15 +475,15 @@ fn test_sentinel() -> ! {
     ok(_) -> panic("no sentinels")
     err(e) -> assert_eq(e.message, "redis: a sentinel connection needs at least one sentinel")
   }
-  match redis.sentinel(["127.0.0.1:56381"], "", "redis://") {
+  match redis.sentinel(["127.0.0.1:16381"], "", "redis://") {
     ok(_) -> panic("no master name")
     err(e) -> assert_eq(e.message, "redis: a sentinel connection needs the master's name")
   }
-  match redis.sentinel_pool(["127.0.0.1:56381"], "shop", "redis://", 0) {
+  match redis.sentinel_pool(["127.0.0.1:16381"], "shop", "redis://", 0) {
     ok(_) -> panic("an empty pool")
     err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
   }
-  match redis.sentinel(["127.0.0.1:56381"], "shop", "nope://") {
+  match redis.sentinel(["127.0.0.1:16381"], "shop", "nope://") {
     ok(_) -> panic("a bad address")
     err(e) -> assert(e.message.starts_with("redis: an address starts with"))
   }
@@ -516,22 +516,22 @@ fn test_tracing() -> ! {
 
   let r = conn().traced(start, end)
   r.set("t", "1")?
-  assert_eq(seen.receive() ?? "", "start SET redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start SET redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token ok")
 
   match r.do(["INCR", "nothing", "extra"]) {
     ok(_) -> panic("a wrong command ran")
     err(e) -> {}
   }
-  assert_eq(seen.receive() ?? "", "start INCR redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start INCR redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token ERR")
 
   r.pipeline().add(["PING"]).add(["PING"]).run()?
-  assert_eq(seen.receive() ?? "", "start PIPELINE redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start PIPELINE redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token ok")
 
   r.multi([["PING"]])?
-  assert_eq(seen.receive() ?? "", "start MULTI redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start MULTI redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token ok")
 
   // A failure without a server code: its kind.
@@ -540,7 +540,7 @@ fn test_tracing() -> ! {
     ok(_) -> panic("no time limit")
     err(e) -> {}
   }
-  assert_eq(seen.receive() ?? "", "start BLPOP redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start BLPOP redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token timeout")
 
   // The timed-out connection was closed: a lost connection.
@@ -548,7 +548,7 @@ fn test_tracing() -> ! {
     ok(_) -> panic("a timed-out connection was used again")
     err(e) -> assert_eq(e.message, "redis: the connection is closed")
   }
-  assert_eq(seen.receive() ?? "", "start PING redis db=0 127.0.0.1:56379")
+  assert_eq(seen.receive() ?? "", "start PING redis db=0 127.0.0.1:16379")
   assert_eq(seen.receive() ?? "", "end token unavailable")
 }
 
@@ -642,7 +642,7 @@ fn test_sharded_pub_sub() -> ! {
     ok(_) -> panic("no channels")
     err(e) -> assert_eq(e.message, "redis: subscribe to at least one channel")
   }
-  match redis.subscribe_sharded("redis://reader:reader@127.0.0.1:56379", ["news:\{1\}"]) {
+  match redis.subscribe_sharded("redis://reader:reader@127.0.0.1:16379", ["news:\{1\}"]) {
     ok(_) -> panic("a refused channel")
     err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
   }
@@ -655,7 +655,7 @@ fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
 }
 
 fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
-  stopped_after_use("rediss://:secret@localhost:56380/0?ca_file=tests/data/ca.pem")
+  stopped_after_use("rediss://:secret@localhost:16380/0?ca_file=tests/data/ca.pem")
 }
 
 fn stopped_after_use(address: String) -> ! {

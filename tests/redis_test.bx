@@ -1,10 +1,10 @@
 // Tests against a real Redis: run them with ./test.sh, which starts one in
-// Docker on 127.0.0.1:56379 (TLS on 56380, a sentinel on 56381).
+// Docker on 127.0.0.1:16379 (TLS on 16380, a sentinel on 16381).
 
 import redis
 import time
 
-let URL = "redis://:secret@127.0.0.1:56379/0"
+let URL = "redis://:secret@127.0.0.1:16379/0"
 
 fn conn() -> redis.Conn {
   match redis.connect(URL) {
@@ -85,7 +85,7 @@ fn test_logging_in() -> ! {
   r.close()
 
   // An ACL user whose password needs escaping, RESP2, database 2.
-  let app = redis.connect("redis://app:p%40ss%3Aw%2Frd%C3%A9@127.0.0.1:56379/2?protocol=2&client_name=montreal")?
+  let app = redis.connect("redis://app:p%40ss%3Aw%2Frd%C3%A9@127.0.0.1:16379/2?protocol=2&client_name=montreal")?
   assert_eq(app.protocol, 2)
   assert(app.server_version() != "")
   app.set("where", "db2")?
@@ -94,17 +94,17 @@ fn test_logging_in() -> ! {
   assert(none_s(conn().get("where")?))
 
   // The password alone, Redis's own form.
-  let short = redis.connect("redis://secret@127.0.0.1:56379")?
+  let short = redis.connect("redis://secret@127.0.0.1:16379")?
   assert_eq(short.ping()?, "PONG")
 
   // The database as a setting.
-  let other = redis.connect("redis://:secret@127.0.0.1:56379?db=2")?
+  let other = redis.connect("redis://:secret@127.0.0.1:16379?db=2")?
   assert_eq(other.get("where")? ?? "", "db2")
   other.flushdb()?
 }
 
 fn test_login_failures() {
-  match redis.connect("redis://:wrong@127.0.0.1:56379") {
+  match redis.connect("redis://:wrong@127.0.0.1:16379") {
     ok(_) -> panic("a wrong password logged in")
     err(e) -> {
       assert_eq(kind_name(e.kind), "Unauthorized")
@@ -112,19 +112,19 @@ fn test_login_failures() {
     }
   }
 
-  match redis.connect("redis://:wrong@127.0.0.1:56379?protocol=2") {
+  match redis.connect("redis://:wrong@127.0.0.1:16379?protocol=2") {
     ok(_) -> panic("a wrong password logged in")
     err(e) -> assert_eq(kind_name(e.kind), "Unauthorized")
   }
 
   // No password at all: the first command is refused.
-  match redis.connect("redis://127.0.0.1:56379?protocol=2") {
+  match redis.connect("redis://127.0.0.1:16379?protocol=2") {
     ok(_) -> panic("no password logged in")
     err(e) -> assert_eq(kind_name(e.kind), "Unauthorized")
   }
 
   // A database that doesn't exist.
-  match redis.connect("redis://:secret@127.0.0.1:56379/99") {
+  match redis.connect("redis://:secret@127.0.0.1:16379/99") {
     ok(_) -> panic("database 99 was selected")
     err(e) -> assert(e.message.contains("out of range"))
   }
@@ -142,18 +142,18 @@ fn test_login_failures() {
 fn test_tls() -> ! {
   let ca = "tests/data/ca.pem"
 
-  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file={ca}")?
+  let s = redis.connect("rediss://:secret@localhost:16380/0?ca_file={ca}")?
   assert_eq(s.ping()?, "PONG")
   s.close()
 
   // An authority that didn't sign the server's certificate.
-  match redis.connect("rediss://:secret@localhost:56380?ca_file=tests/data/stranger-ca.pem") {
+  match redis.connect("rediss://:secret@localhost:16380?ca_file=tests/data/stranger-ca.pem") {
     ok(_) -> panic("an unknown certificate was trusted")
-    err(e) -> assert(e.message.starts_with("redis: TLS with localhost:56380 failed"))
+    err(e) -> assert(e.message.starts_with("redis: TLS with localhost:16380 failed"))
   }
 
   // A plain port spoken to with TLS.
-  match redis.connect("rediss://:secret@localhost:56379?ca_file={ca}&connect_timeout=2000") {
+  match redis.connect("rediss://:secret@localhost:16379?ca_file={ca}&connect_timeout=2000") {
     ok(_) -> panic("TLS on the plain port")
     err(e) -> assert(e.message.contains("TLS"))
   }
@@ -410,7 +410,7 @@ fn push_later(key: String, ms: Int) {
 
 fn test_time_limits() -> ! {
   // BLPOP waits longer than the time limit: blocking commands get theirs.
-  let quick = redis.connect("redis://:secret@127.0.0.1:56379/0?timeout=200")?
+  let quick = redis.connect("redis://:secret@127.0.0.1:16379/0?timeout=200")?
   assert(none_p(quick.blpop(["nothing"], 500)?))
 
   // Waiting for ever isn't cut short by the time limit.

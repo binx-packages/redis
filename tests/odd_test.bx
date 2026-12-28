@@ -7,7 +7,7 @@ import process
 import redis
 import time
 
-let URL = "redis://:secret@127.0.0.1:56379/0"
+let URL = "redis://:secret@127.0.0.1:16379/0"
 
 fn kind_name(k: Failure) -> String {
   match k {
@@ -473,7 +473,7 @@ fn test_sentinel_odd_cases() -> ! {
   let s4 = listen(27415)
   spawn serve(s4, [[hello(), one("*2\r\n+127.0.0.1\r\n+27416\r\n")]])
   let s5 = listen(27417)
-  spawn serve(s5, [[hello(), one("*2\r\n+127.0.0.1\r\n+56379\r\n")]])
+  spawn serve(s5, [[hello(), one("*2\r\n+127.0.0.1\r\n+16379\r\n")]])
 
   // A "master" whose ROLE fails, and one that is a replica.
   let m1 = listen(27414)
@@ -499,7 +499,7 @@ fn test_sentinel_odd_cases() -> ! {
 // ------------------------------------------------------------ permissions
 
 fn test_permissions() -> ! {
-  let r = redis.connect("redis://reader:reader@127.0.0.1:56379")?
+  let r = redis.connect("redis://reader:reader@127.0.0.1:16379")?
   match r.rename("a", "b") {
     ok -> panic("rename without permission")
     err(e) -> assert_eq(kind_name(e.kind), "Forbidden")
@@ -548,7 +548,7 @@ fn test_addresses() -> ! {
   assert_eq(connect_error("redis://:%2A%41@[::1]?connect_timeout=300").starts_with("redis: can't reach ::1:6379"), true)
 
   // The rest of the settings, through a real connection.
-  let full = "rediss://:secret@localhost:56380/1?client_name=a%2Db&cert=tests/data/client.pem&key=tests/data/client.key&ca_file=tests/data/ca.pem&sentinel_user=x&sentinel_password=y"
+  let full = "rediss://:secret@localhost:16380/1?client_name=a%2Db&cert=tests/data/client.pem&key=tests/data/client.key&ca_file=tests/data/ca.pem&sentinel_user=x&sentinel_password=y"
   let c = redis.connect(full)?
   assert_eq(c.do(["CLIENT", "GETNAME"])?.text() ?? "", "a-b")
 }
@@ -556,7 +556,7 @@ fn test_addresses() -> ! {
 // ------------------------------------------------------------ TLS limits
 
 fn test_tls_time_limit() -> ! {
-  let s = redis.connect("rediss://:secret@localhost:56380/0?ca_file=tests/data/ca.pem")?
+  let s = redis.connect("rediss://:secret@localhost:16380/0?ca_file=tests/data/ca.pem")?
   match s.with_timeout(100).do(["BLPOP", "nothing", "1"]) {
     ok(_) -> panic("no time limit over TLS")
     err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")

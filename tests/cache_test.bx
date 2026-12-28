@@ -4,14 +4,14 @@ import redis
 import time
 
 fn cache(max_keys: Int) -> redis.Conn {
-  match redis.cached("redis://:secret@127.0.0.1:56379/14", 2, max_keys) {
+  match redis.cached("redis://:secret@127.0.0.1:16379/14", 2, max_keys) {
     err(e) -> panic(e.message)
     ok(r) -> r
   }
 }
 
 fn plain() -> redis.Conn {
-  match redis.connect("redis://:secret@127.0.0.1:56379/14") {
+  match redis.connect("redis://:secret@127.0.0.1:16379/14") {
     err(e) -> panic(e.message)
     ok(c) -> c
   }
@@ -128,9 +128,9 @@ fn test_the_oldest_answers_go_first() -> ! {
 // connections, on 14, stay): everything held is dropped, and
 // the cache starts again.
 fn test_a_lost_tracking_connection() -> ! {
-  let other = redis.connect("redis://:secret@127.0.0.1:56379/15")?
+  let other = redis.connect("redis://:secret@127.0.0.1:16379/15")?
   other.set("cache:lost", "1")?
-  let r = redis.cached("redis://:secret@127.0.0.1:56379/15", 2, 100)?
+  let r = redis.cached("redis://:secret@127.0.0.1:16379/15", 2, 100)?
   r.get("cache:lost")?
   r.get("cache:lost")?
   assert_eq(stats(r).answers, 1)
@@ -179,11 +179,11 @@ fn test_a_lost_tracking_connection() -> ! {
 }
 
 fn test_cache_failures() -> ! {
-  match redis.cached("redis://:secret@127.0.0.1:56379", 0, 10) {
+  match redis.cached("redis://:secret@127.0.0.1:16379", 0, 10) {
     ok(_) -> panic("an empty pool")
     err(e) -> assert_eq(e.message, "redis: a pool needs at least 1 connection, got 0")
   }
-  match redis.cached("redis://:secret@127.0.0.1:56379", 1, 0) {
+  match redis.cached("redis://:secret@127.0.0.1:16379", 1, 0) {
     ok(_) -> panic("an empty cache")
     err(e) -> assert_eq(e.message, "redis: a cache holds at least 1 answer, got 0")
   }
@@ -195,7 +195,7 @@ fn test_cache_failures() -> ! {
     ok(_) -> panic("nothing there")
     err(e) -> assert(e.message.starts_with("redis: can't reach 127.0.0.1:1"))
   }
-  match redis.cached("redis://reader:reader@127.0.0.1:56379", 1, 1) {
+  match redis.cached("redis://reader:reader@127.0.0.1:16379", 1, 1) {
     ok(_) -> panic("no permission")
     err(e) -> assert_eq(e.fields["code"] ?? "", "NOPERM")
   }

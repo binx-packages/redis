@@ -1,11 +1,11 @@
-// A ring: three databases of the test server (./test.sh, 127.0.0.1:56379)
+// A ring: three databases of the test server (./test.sh, 127.0.0.1:16379)
 // as three shards, and pretend shards that come and go.
 
 import net
 import redis
 import time
 
-let SHARDS = ["redis://:secret@127.0.0.1:56379/11", "redis://:secret@127.0.0.1:56379/12", "redis://:secret@127.0.0.1:56379/13"]
+let SHARDS = ["redis://:secret@127.0.0.1:16379/11", "redis://:secret@127.0.0.1:16379/12", "redis://:secret@127.0.0.1:16379/13"]
 
 fn ring() -> redis.Conn {
   match redis.ring(SHARDS, 2) {
@@ -15,7 +15,7 @@ fn ring() -> redis.Conn {
 }
 
 fn db(n: Int) -> redis.Conn {
-  match redis.connect("redis://:secret@127.0.0.1:56379/{n}") {
+  match redis.connect("redis://:secret@127.0.0.1:16379/{n}") {
     err(e) -> panic(e.message)
     ok(c) -> c
   }
@@ -142,7 +142,7 @@ fn serve(l: net.Listener, turns: List[String]) {
   heartbeats it's left out again.
 */
 fn test_a_shard_that_comes_and_goes() -> ! {
-  let r = redis.ring(["redis://:secret@127.0.0.1:56379/11", "redis://127.0.0.1:27441"], 1)?
+  let r = redis.ring(["redis://:secret@127.0.0.1:16379/11", "redis://127.0.0.1:27441"], 1)?
   assert_eq(r.masters()?.len(), 1)
   r.set("lone:shard", "yes")?
 
@@ -195,7 +195,7 @@ fn test_ring_failures() -> ! {
     ok(_) -> panic("no shard answers")
     err(e) -> assert(e.message.starts_with("redis: no shard of the ring answered: redis: can't reach 127.0.0.1:1"))
   }
-  match redis.ring(["redis://reader:reader@127.0.0.1:56379"], 1) {
+  match redis.ring(["redis://reader:reader@127.0.0.1:16379"], 1) {
     ok(_) -> panic("no permission to read the command table")
     err(e) -> assert_eq(e.fields["code"] ?? "", "NOPERM")
   }
