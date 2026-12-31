@@ -326,6 +326,21 @@ fn test_odd_shapes() -> ! {
 // ------------------------------------------------------------ logging in
 
 // A server older than Redis 6: no HELLO, so RESP2 and AUTH.
+// About a command that it doesn't know, Redis repeats the words that came with it: the
+// password is one of them.
+fn test_a_password_that_the_server_repeats_is_hidden() -> ! {
+  let unknown = "-ERR unknown command `AUTH`, with args beginning with: `maple-syrup`, \r\n"
+  let hello = "-ERR syntax error in HELLO option 'AUTH default maple-syrup'\r\n"
+  let l = listen(27451)
+  spawn serve(l, [[[hello]], [["-NOPROTO no\r\n"], [unknown]]])
+  for _ in 0..2 {
+    match redis.connect("redis://:maple-syrup@127.0.0.1:27451/0") {
+      ok(_) -> panic("connected")
+      err(e) -> assert(e.message.contains("[hidden]") and not e.message.contains("maple"), e.message)
+    }
+  }
+}
+
 fn test_old_server() -> ! {
   let l = listen(27406)
   let old = [

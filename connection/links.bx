@@ -14,6 +14,12 @@ import connection.connections.{Conn}
 import connection.pooling.{Ask}
 import connection.resp.{empty, encode, parse}
 
+// What the server says to a login, without the password: about a command that it doesn't
+// know, Redis repeats the words that came with it, and failures end up in logs.
+private fn without_password(message: String, conn: Conn) -> String {
+  conn.cfg.password.len() > 3 ? message.replace(conn.cfg.password, "[hidden]") : message
+}
+
 // Logs in and picks the database: HELLO 3 with AUTH and SETNAME when the
 // server knows RESP3, AUTH and CLIENT SETNAME otherwise.
 fn login(conn: Conn, deadline: Int) -> Conn! {
@@ -36,7 +42,7 @@ fn login(conn: Conn, deadline: Int) -> Conn! {
         // Older than Redis 6 (no HELLO), or RESP3 turned off: RESP2.
         let old = message.contains("unknown command") or code == "NOPROTO"
         if not old {
-          let _ = failure_of(code, message)?
+          let _ = failure_of(code, without_password(message, conn))?
         }
       }
       _ -> {
@@ -58,7 +64,7 @@ fn login(conn: Conn, deadline: Int) -> Conn! {
       }
       match ask(conn, auth, deadline)? {
         ServerError(code, message) -> {
-          let _ = failure_of(code, message)?
+          let _ = failure_of(code, without_password(message, conn))?
         }
         _ -> {}
       }
